@@ -1,0 +1,56 @@
+[package]
+name = "framebeam"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "P2P screen streamer with a high frame rate. Stream from Windows, watch on Windows and Linux"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+cpal = "0.18"
+getrandom = "0.4"
+iroh = "1.7"
+iroh-tickets = "1"
+opus = "0.4"
+sys-locale = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std"] }
+
+# The window with buttons. `glow` (OpenGL) is lighter than wgpu, which is on by default.
+[dependencies.eframe]
+version = "0.38"
+default-features = false
+features = ["accesskit", "default_fonts", "glow", "clipboard", "x11", "wayland"]
+
+# Everything below is needed only on Windows, a Linux build does not even download it.
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+windows-capture = "2.0.1"
+winit = "0.30"
+
+# The version must match the one inside windows-capture, otherwise
+# the D3D11 types from the two libraries would count as different.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+strip = true

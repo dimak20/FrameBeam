@@ -1,0 +1,8 @@
+# Builds the C++ runtime into the exe so that nobody has to install VC++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# CMake builds the Opus library, and version 4.0 does not know Visual Studio 2026 yet.
+# If you update CMake (winget upgrade Kitware.CMake), this section can be removed.
+[env]
+CMAKE_GENERATOR_x86_64_pc_windows_msvc = "Visual Studio 17 2022"

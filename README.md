@@ -1,0 +1,105 @@
+# FrameBeam
+
+**English** | [Русский](README.ru.md)
+
+Show your screen or a single window to a friend via a link, at the full refresh rate of your monitor. The video goes directly from PC to PC, with no account and no browser.
+
+![Launcher window](docs/window-en.png)
+
+- **High frame rate.** As many FPS as your monitor refreshes, with no 60 FPS cap.
+- **One file.** The same program streams and watches. Nothing to install on Windows.
+- **Peer-to-peer.** The connection is encrypted and goes directly whenever the network allows it.
+- **Sound.** A single window sends only its own sound, so a friend in a voice chat does not hear themselves.
+- **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
+- **Hardware encoding.** H.264 on the GPU, so the CPU stays free for the game.
+
+## Requirements
+
+| | Stream | Watch |
+|---|---|---|
+| **Windows 10 (2004 or later), 11** | yes, needs a GPU with an H.264 encoder | yes |
+| **Linux** | no | yes, needs [mpv](https://mpv.io) |
+
+So far it has been tested with an NVIDIA GPU only. AMD and Intel should work through the same Windows interface, but nobody has checked yet.
+
+## How to use
+
+1. Run the program, choose the whole screen or a window, and press **Start streaming**.
+2. Copy the link and send it to a friend.
+3. The friend runs the same program, pastes the link and presses **Connect**.
+
+Anyone who has the link can watch. Every stream gets a new link, and the old one stops working when the stream ends.
+
+The player's title bar shows the latency and the route:
+
+- `direct`: the PCs talk to each other without a middleman.
+- `via relay`: a direct connection was not possible, so the encrypted traffic goes through a public [iroh](https://www.iroh.computer) relay. Expect a higher ping and a lower bitrate.
+
+### Command line
+
+```
+framebeam stream                      share the whole screen
+framebeam stream --window genshin     share one window, by part of its title
+framebeam windows                     list the windows
+framebeam view <LINK>                 watch
+framebeam test --pattern --fps 200    check the GPU without the network
+```
+
+`--help` lists all the options. `--lang en` and `--lang ru` set the language.
+
+## Good to know
+
+- **The monitor is the limit.** Windows hands over the picture of a window no more often than the monitor refreshes. A game running at 200 FPS on a 100 Hz monitor is streamed at 100 FPS.
+- **Limit the FPS in the game.** If the game takes the whole GPU, there is little left for the stream.
+- **Sound lags by about 0.1 s,** and the picture is held back to match it. `framebeam view <LINK> --no-sync` shows the picture immediately.
+- **Watching on the same PC** works, but without sound when the whole screen is shared. Otherwise it would echo.
+- **Windows may warn** about an unknown publisher, because the program is not signed.
+
+## Performance
+
+Measured between two copies on one PC (RTX 3060, 1080p), so the network adds almost nothing:
+
+| | FPS | Latency from capture to window |
+|---|---|---|
+| Test pattern, 50 Mbit/s | 200 | 4 ms |
+| Real screen, 100 Hz monitor | 99 | 5 ms |
+| With the picture aligned to the sound | 100 | about 130 ms |
+
+## Building
+
+You need [Rust](https://rustup.rs) 1.95 or later and CMake, which builds the Opus library.
+
+**Windows.** Install Visual Studio Build Tools with the C++ workload.
+
+```
+cargo build --release
+```
+
+The project builds Opus with Visual Studio 2022. If you have another version, set its CMake generator first:
+
+```powershell
+$env:CMAKE_GENERATOR_x86_64_pc_windows_msvc = "Visual Studio 18 2026"
+```
+
+**Linux.** On Ubuntu or Debian:
+
+```
+sudo apt install build-essential cmake pkg-config libasound2-dev mpv
+cargo build --release
+```
+
+## How it works
+
+```
+screen -> Windows Graphics Capture -> H.264 on the GPU -> iroh (QUIC) -> decoder -> window
+sound  -> WASAPI loopback          -> Opus             -> iroh (QUIC) -> speakers
+```
+
+- Frames stay in GPU memory from capture to encoding.
+- Video is sent in groups that start with a keyframe. If the network cannot keep up, the rest of the group is dropped and a fresh one begins, so the delay does not build up.
+- Sound goes in separate 5 ms packets. A lost packet is concealed instead of being sent again.
+- The viewer reports how long frames were on their way, and the streamer adjusts the bitrate.
+
+## License
+
+[MIT](LICENSE)

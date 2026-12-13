@@ -1,0 +1,330 @@
+//! The `stream`, `view` and `test` commands on Windows.
+
+use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use tokio::io::AsyncReadExt;
+use tokio::sync::oneshot;
+use tokio::time::{MissedTickBehavior, interval};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::core::HSTRING;
+use windows_capture::monitor::Monitor;
+use windows_capture::window::Window;
+
+use crate::audio::Player;
+use crate::encoder::Job;
+use crate::lang::{t, tr};
+use crate::net::{self, Broadcast, Video};
+use crate::protocol::{Link, VideoInfo};
+use crate::sound_capture::{self, Sound};
+use crate::source::{self, Source};
+use crate::stats::{Reporter, Side, Stats};
+use crate::sync::Pacer;
+use crate::window::{self, Options};
+use crate::{StreamArgs, VideoArgs, link_prefix, spawn, viewer};
+
+/// The program is built without a console so that no black window flashes on a double click.
+/// But if it was started from a terminal, attach to it so that the text is visible.
+pub fn attach_console() {
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Media Foundation is built on COM, and COM is turned on separately in each thread.
+pub fn init_thread() {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+/// Finds what we were asked to show.
+fn find_source(args: &VideoArgs) -> Result<(Source, VideoInfo, bool)> {
+    let monitor =
+        Monitor::primary().with_context(|| t!("no monitor found", "монитор не найден"))?;
+    let source = if let Some(id) = args.window_id {
+        let window = Window::from_raw_hwnd(id as *mut _);
+        ensure!(
+            window.is_valid(),
+            "{}",
+            t!("this window is already closed", "это окно уже закрыто")
+        );
+        Source::Window(window)
+    } else if let Some(text) = &args.window {
+        Source::Window(find_window(text)?)
+    } else if args.pattern {
+        Source::Pattern
+    } else {
+        Source::Screen(monitor)
+    };
+    let (width, height) = source.size()?;
+    // Windows delivers the picture no more often than the monitor refreshes, even if the game is faster.
+    let refresh = monitor.refresh_rate()?;
+    let (fps, limit_fps) = match (args.fps, source) {
+        (fps, Source::Pattern) => (fps.unwrap_or(200), false),
+        (Some(fps), _) if fps < refresh => (fps, true),
+        (Some(fps), _) if fps > refresh => {
+            println!(
+                "{}",
+                t!(
+                    "The monitor runs at {refresh} Hz, so {refresh} FPS is the maximum",
+                    "Монитор работает на {refresh} Гц, больше {refresh} FPS с него не получить"
+                )
+            );
+            (refresh, false)
+        }
+        _ => (refresh, false),
+    };
+    // The codec needs even sizes, `& !1` drops the last bit.
+    let info = VideoInfo { size: (width & !1, height & !1), fps };
+    let (width, height) = info.size;
+    println!(
+        "{}",
+        t!(
+            "{width}x{height}, {fps} FPS, {} Mbit/s",
+            "{width}x{height}, {fps} FPS, {} Мбит/с",
+            args.bitrate
+        )
+    );
+    Ok((source, info, limit_fps))
+}
+
+fn find_window(text: &str) -> Result<Window> {
+    let text = text.to_lowercase();
+    let mut found = source::windows()?;
+    found.retain(|(_, label)| label.to_lowercase().contains(&text));
+    match found.as_slice() {
+        [] => bail!(t!(
+            "no window with that name. To list all windows run: framebeam windows",
+            "нет окна с таким названием. Все окна покажет команда: framebeam windows"
+        )),
+        [(window, label)] => {
+            println!("{}", t!("Window: {label}", "Окно: {label}"));
+            Ok(*window)
+        }
+        many => {
+            let names: Vec<_> = many.iter().map(|(_, label)| label.as_str()).collect();
+            bail!(t!(
+                "several windows match, be more specific:\n  {}",
+                "подходит несколько окон, уточни название:\n  {}",
+                names.join("\n  ")
+            ))
+        }
+    }
+}
+
+/// Refresh rate of the primary monitor.
+pub fn refresh_rate() -> Option<u32> {
+    Monitor::primary().ok()?.refresh_rate().ok()
+}
+
+/// Windows for the list in the interface: number and label.
+pub fn windows() -> Vec<(isize, String)> {
+    let found = source::windows().unwrap_or_default();
+    found.into_iter().map(|(window, label)| (window.as_raw_hwnd() as isize, label)).collect()
+}
+
+fn start_media() -> Result<()> {
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
+    Ok(())
+}
+
+/// Name of the system mark "this computer is streaming all its sounds".
+fn marker_name(link: &Link) -> HSTRING {
+    format!("Local\\framebeam-{}", link.addr.id).into()
+}
+
+/// The stream comes from this same computer and captures all its sounds. If the viewer
+/// plays them, they get back into the stream, and a growing echo appears.
+fn would_echo(link: &Link) -> bool {
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &marker_name(link)) } {
+        Ok(marker) => {
+            let _ = unsafe { CloseHandle(marker) };
+            true
+        }
+        // No mark means the streamer is on another computer. Any other error
+        // (for example, access denied) means the mark exists.
+        Err(error) => error.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
+    }
+}
+
+/// Shares the screen via a link.
+pub fn stream(args: StreamArgs) -> Result<()> {
+    start_media()?;
+    let (source, info, limit_fps) = find_source(&args.video)?;
+    let bitrate = args.video.bitrate * 1_000_000;
+    let sound = match source {
+        _ if args.no_audio => None,
+        Source::Window(window) => Some(Sound::Only(window.process_id()?)),
+        // The window with buttons may have started a viewer too, so we exclude all of it.
+        _ => Some(Sound::AllExcept(args.launcher.unwrap_or(std::process::id()))),
+    };
+    let stats = Arc::new(Stats::default());
+    let slow_down = args.slow_down.map(|mbit| mbit * 1_000_000);
+    let broadcast = Arc::new(Broadcast::new(bitrate, slow_down));
+
+    let sink = broadcast.clone();
+    let job = Job {
+        info,
+        bitrate: broadcast.bitrate.clone(),
+        limit_fps,
+        sink: Box::new(move |packet| {
+            sink.send(packet);
+            Ok(())
+        }),
+        keyframe: broadcast.keyframe.clone(),
+        stats: stats.clone(),
+    };
+    let audio = broadcast.clone();
+    let (ended, source_ended) = oneshot::channel();
+    let on_link = |link: &Link| {
+        if let Some(Sound::AllExcept(_)) = sound {
+            // The mark lives while this process runs, Windows removes it by itself.
+            if let Err(error) = unsafe { CreateMutexW(None, false, &marker_name(link)) } {
+                println!(
+                    "{}",
+                    t!(
+                        "Do not open this stream on this computer, it will echo: {error}",
+                        "Не открывай этот стрим на этом же компьютере, будет эхо: {error}"
+                    )
+                );
+            }
+        }
+        println!("{}{link}", link_prefix());
+        // Capture starts only when the link is ready.
+        spawn(tr("capture", "захват"), move || {
+            source.run(job)?;
+            println!(
+                "{}",
+                t!("The window was closed, the stream is over", "Окно закрыли, стрим закончен")
+            );
+            let _ = ended.send(());
+            Ok(())
+        });
+        if let Some(sound) = sound {
+            spawn(tr("audio", "звук"), move || {
+                sound_capture::run(sound, |data| audio.send_audio(data))
+            });
+        }
+    };
+
+    net::run(async {
+        let report = print_stats(stats.clone());
+        let stop = async {
+            tokio::select! {
+                _ = report => {}
+                _ = source_ended => {}
+                _ = tokio::signal::ctrl_c() => {}
+                // Only the window with buttons passes the process number.
+                _ = stdin_closed(), if args.launcher.is_some() => {}
+                _ = tokio::time::sleep(Duration::from_secs(args.seconds.unwrap_or(0))), if args.seconds.is_some() => {}
+            }
+        };
+        net::host(info, bitrate, broadcast, stats, on_link, stop).await
+    })
+}
+
+async fn print_stats(stats: Arc<Stats>) {
+    let mut reporter = Reporter::new(Side::Streamer, &stats);
+    let mut timer = interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    timer.tick().await;
+    loop {
+        timer.tick().await;
+        println!("{}", reporter.tick(&stats));
+    }
+}
+
+/// The window with buttons keeps our stdin open. If it closed or crashed,
+/// the read ends and the stream stops: the screen does not stay shared in the background.
+async fn stdin_closed() {
+    let mut buffer = [0; 64];
+    let mut stdin = tokio::io::stdin();
+    while matches!(stdin.read(&mut buffer).await, Ok(n) if n > 0) {}
+}
+
+/// Shows someone else's screen.
+pub fn view(link: Link, seconds: Option<u64>, align: bool) -> Result<()> {
+    start_media()?;
+    let muted = would_echo(&link);
+    if muted {
+        println!(
+            "{}",
+            t!(
+                "This stream comes from this computer: sound is off to avoid an echo",
+                "Стрим идёт с этого же компьютера: звук не включаю, чтобы не было эха"
+            )
+        );
+    }
+    let stats = Arc::new(Stats::default());
+    let (stop, stopped) = oneshot::channel();
+    let mut network = None;
+
+    let options = Options { side: Side::Viewer, hidden_from_capture: false, seconds };
+    window::run(options, stats.clone(), |target| {
+        network = Some(spawn(tr("network", "сеть"), move || {
+            let mut player = Player::new(stats.clone())?;
+            let shared = stats.clone();
+            let start = move |video: Video| {
+                let packets = Pacer::new(video.packets, shared.clone(), video.skip, align);
+                spawn(tr("video", "видео"), move || {
+                    viewer::view_loop(target, video.info, packets, shared)
+                });
+            };
+            let on_audio = move |data: &[u8], offset| {
+                if !muted {
+                    player.receive(data, offset);
+                }
+            };
+            net::run(net::watch(link, stats, start, on_audio, wait(stopped)))
+        }));
+    })?;
+
+    // The window was closed: say goodbye so that the streamer does not send video into the void.
+    let _ = stop.send(());
+    if let Some(network) = network {
+        let _ = network.join();
+    }
+    Ok(())
+}
+
+async fn wait(stopped: oneshot::Receiver<()>) {
+    let _ = stopped.await;
+}
+
+/// The same video path but without the network: to test the GPU.
+pub fn test(args: VideoArgs, seconds: Option<u64>) -> Result<()> {
+    start_media()?;
+    let (source, info, limit_fps) = find_source(&args)?;
+    let stats = Arc::new(Stats::default());
+
+    // The queue is short: if the window cannot keep up, frames are dropped before encoding
+    // instead of adding delay. An encoded frame cannot be dropped, the next ones depend on it.
+    let (sender, receiver) = sync_channel(2);
+    let job = Job {
+        info,
+        bitrate: Arc::new((args.bitrate * 1_000_000).into()),
+        limit_fps,
+        sink: Box::new(move |packet| {
+            sender.send(packet).map_err(|_| anyhow!(t!("the window is closed", "окно закрыто")))
+        }),
+        keyframe: Arc::default(),
+        stats: stats.clone(),
+    };
+
+    let options = Options {
+        side: Side::Local,
+        // Otherwise there would be an endless corridor of mirrors.
+        hidden_from_capture: matches!(source, Source::Screen(_)),
+        seconds,
+    };
+    window::run(options, stats.clone(), |target| {
+        // `move` hands the variables over to the thread for good: they cannot be used here any more.
+        spawn(tr("video", "видео"), move || {
+            viewer::view_loop(target, info, receiver.into_iter(), stats)
+        });
+        spawn(tr("capture", "захват"), move || source.run(job));
+    })
+}
