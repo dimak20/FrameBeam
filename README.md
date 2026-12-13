@@ -13,6 +13,10 @@ Show your screen or a single window to a friend via a link, at the full refresh 
 - **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
 - **Hardware encoding.** H.264 on the GPU, so the CPU stays free for the game.
 
+## Download
+
+Get the latest version on the [Releases](https://github.com/dimak20/FrameBeam/releases/latest) page: one file for Windows, one for Linux.
+
 ## Requirements
 
 | | Stream | Watch |

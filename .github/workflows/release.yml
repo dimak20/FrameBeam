@@ -1,0 +1,104 @@
+name: Release
+
+# Pushing a tag such as v0.3.0 builds both programs and creates a draft release.
+# A manual run ("Run workflow") only builds them, to check that everything works.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          # .cargo/config.toml asks CMake for Visual Studio 2022, which this image has.
+          - name: windows-x64
+            os: windows-2022
+          # An older Ubuntu, so that the program also runs on older systems.
+          - name: linux-x64
+            os: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libasound2-dev
+
+      # --locked: fail if Cargo.lock was not updated together with Cargo.toml.
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Pack
+        env:
+          PLATFORM: ${{ matrix.name }}
+        run: |
+          version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/framebeam.exe "dist/framebeam-$version-$PLATFORM.exe"
+          else
+            # An archive keeps the permission to run the file.
+            tar -czf "dist/framebeam-$version-$PLATFORM.tar.gz" -C target/release framebeam
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      # A draft is visible only to the owner until "Publish release" is pressed.
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum framebeam-* > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft \
+            --verify-tag \
+            --title "FrameBeam ${GITHUB_REF_NAME#v}" \
+            --notes-file .github/release-notes.md \
+            --generate-notes
