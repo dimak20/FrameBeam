@@ -13,15 +13,20 @@ use tokio::time::{interval, sleep};
 use crate::audio::Player;
 use crate::lang::t;
 use crate::net::{self, Video};
-use crate::protocol::{Link, VideoInfo};
+use crate::protocol::{Codec, Link, VideoInfo};
 use crate::sound::Named;
-use crate::spawn;
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
+use crate::{Encoder, spawn};
 
-/// The "new frame has started" mark (H.264 AUD). Without it mpv would learn that a frame
+/// The "new frame has started" mark (AUD). Without it mpv would learn that a frame
 /// is over only when the next one arrives, and would show everything one frame late.
-const FRAME_END: [u8; 6] = [0, 0, 0, 1, 0x09, 0xF0];
+fn frame_end(codec: Codec) -> &'static [u8] {
+    match codec {
+        Codec::H264 => &[0, 0, 0, 1, 0x09, 0xF0],
+        Codec::H265 => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
+    }
+}
 
 /// Streaming from Linux is not possible, so there is nothing to list.
 pub fn windows() -> Vec<(isize, String)> {
@@ -29,6 +34,10 @@ pub fn windows() -> Vec<(isize, String)> {
 }
 
 pub fn sounds() -> Vec<Named> {
+    Vec::new()
+}
+
+pub fn encoders() -> Vec<Encoder> {
     Vec::new()
 }
 
@@ -76,7 +85,8 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool, software: bool) -> Re
             }
         };
         let on_audio = move |data: &[u8], offset| player.receive(data, offset);
-        net::watch(link, stats.clone(), start, on_audio, stop).await
+        // mpv brings its own decoders for both codecs.
+        net::watch(link, stats.clone(), |_| Ok(()), start, on_audio, stop).await
     })
 }
 
@@ -112,8 +122,11 @@ fn play(info: VideoInfo, packets: Pacer, stats: Arc<Stats>, software: bool) -> R
             "--cache=no",
             "--opengl-swapinterval=0",
             "--demuxer=lavf",
-            "--demuxer-lavf-format=h264",
         ])
+        .arg(match info.codec {
+            Codec::H264 => "--demuxer-lavf-format=h264",
+            Codec::H265 => "--demuxer-lavf-format=hevc",
+        })
         .arg(if software { "--hwdec=no" } else { "--hwdec=auto-safe" })
         .arg(format!("--container-fps-override={}", info.fps))
         .arg("-")
@@ -126,7 +139,8 @@ fn play(info: VideoInfo, packets: Pacer, stats: Arc<Stats>, software: bool) -> R
         .with_context(|| t!("mpv does not accept video", "mpv не принимает видео"))?;
 
     for packet in packets {
-        let result = input.write_all(&packet.data).and_then(|()| input.write_all(&FRAME_END));
+        let result =
+            input.write_all(&packet.data).and_then(|()| input.write_all(frame_end(info.codec)));
         match result {
             Ok(()) => stats.frame_shown(&packet),
             // The mpv window was closed. We leave, the frame queue closes, and the network ends by itself.

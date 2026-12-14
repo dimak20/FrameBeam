@@ -197,8 +197,8 @@ fn describe(
     let seconds = (to.0 - from.0).as_secs_f64();
     let rate = |get: fn(&Totals) -> u64| (get(&to.1) - get(&from.1)) as f64 / seconds;
     let captured = t!(
-        "capture {:.1} | H.264 {:.1} FPS | dropped {}",
-        "захват {:.1} | H.264 {:.1} FPS | пропущено {}",
+        "capture {:.1} | encoded {:.1} FPS | dropped {}",
+        "захват {:.1} | сжато {:.1} FPS | пропущено {}",
         rate(|t| t.captured),
         rate(|t| t.encoded),
         to.1.dropped - from.1.dropped,

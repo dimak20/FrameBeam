@@ -1,4 +1,4 @@
-//! The viewer side: H.264 -> NV12 texture -> window.
+//! The viewer side: H.264 or H.265 -> NV12 texture -> window.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -10,13 +10,12 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BOOL, Interface};
 
 use crate::d3d::{self, Converter};
-use crate::encoder::video_type;
+use crate::encoder::{find_transforms, subtype, video_type};
 use crate::lang::t;
-use crate::protocol::{Packet, VideoInfo};
+use crate::protocol::{Codec, Packet, VideoInfo};
 use crate::stats::Stats;
 use crate::window::{Target, WindowSize};
 
@@ -42,6 +41,20 @@ pub fn view_loop(
     Ok(())
 }
 
+/// Windows always has a decoder for H.264. For H.265 it comes as a separate extension.
+pub fn find_decoder(codec: Codec) -> Result<IMFActivate> {
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let formats = (subtype(codec), MFVideoFormat_NV12);
+    let found = find_transforms(MFT_CATEGORY_VIDEO_DECODER, flags, formats)?;
+    found.into_iter().next().map(|(decoder, _)| decoder).with_context(|| match codec {
+        Codec::H264 => t!("Windows has no H.264 decoder", "в Windows нет декодера H.264"),
+        Codec::H265 => t!(
+            "this computer cannot play H.265. Install \"HEVC Video Extensions\" from the Microsoft Store or ask the streamer to choose H.264",
+            "на этом компьютере нечем показать H.265. Установи «Расширения для видео HEVC» из Microsoft Store или попроси стримера выбрать H.264"
+        ),
+    })
+}
+
 struct Decoder {
     transform: IMFTransform,
     /// Must live as long as the decoder. The underscore tells the compiler
@@ -53,8 +66,7 @@ impl Decoder {
     fn new(device: &ID3D11Device, info: VideoInfo) -> Result<Self> {
         let manager = d3d::device_manager(device)?;
         unsafe {
-            let transform: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let transform: IMFTransform = find_decoder(info.codec)?.ActivateObject()?;
             // Without this the decoder hoards frames "in reserve" and adds delay.
             transform.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
             transform
@@ -62,7 +74,7 @@ impl Decoder {
                 .with_context(|| {
                     t!("the decoder rejected the GPU", "декодер не принял видеокарту")
                 })?;
-            transform.SetInputType(0, &video_type(&MFVideoFormat_H264, info)?, 0)?;
+            transform.SetInputType(0, &video_type(&subtype(info.codec), info)?, 0)?;
             let decoder = Self { transform, _manager: manager };
             decoder.choose_output()?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;

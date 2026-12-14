@@ -1,6 +1,6 @@
 [package]
 name = "framebeam"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "P2P screen streamer with a high frame rate. Stream from Windows, watch on Windows and Linux"

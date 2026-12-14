@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Align, ComboBox, Layout, PopupCloseBehavior, RichText, Ui};
 
+use crate::Encoder;
 use crate::lang::{self, Lang, t, tr};
 use crate::protocol::Link;
 use crate::sound::{self, Named, SoundSource};
@@ -18,7 +19,7 @@ use task::Task;
 use theme::{Icon, Look, accent, big_button, bold, card, chip, icon_button, list_style, red};
 
 /// The part of the page under the preview. The preview gets the rest of the height.
-const CONTROLS_HEIGHT: f32 = 268.0;
+const CONTROLS_HEIGHT: f32 = 308.0;
 
 pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
@@ -26,7 +27,7 @@ pub fn run() -> Result<()> {
             // On Linux this connects the window with its icon in the menu.
             .with_app_id("framebeam")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))?)
-            .with_inner_size([540.0, if cfg!(windows) { 628.0 } else { 300.0 }])
+            .with_inner_size([540.0, if cfg!(windows) { 668.0 } else { 300.0 }])
             .with_min_inner_size([460.0, 260.0]),
         ..Default::default()
     };
@@ -58,6 +59,9 @@ struct Launcher {
     refresh: u32,
     fps: u32,
     bitrate: u32,
+    encoder: Encoder,
+    /// Those that work on this computer.
+    encoders: Vec<Encoder>,
     /// What to send. Several sounds are mixed into one.
     sounds: Vec<Named>,
     /// Programs and devices found when the list was opened.
@@ -84,6 +88,8 @@ impl Launcher {
             refresh,
             fps: refresh,
             bitrate: 30,
+            encoder: Encoder::H264,
+            encoders: crate::app::encoders(),
             sounds: vec![computer_sound()],
             found_sounds: Vec::new(),
             link: String::new(),
@@ -146,6 +152,12 @@ impl Launcher {
                 let name = t!("{} (monitor)", "{} (монитор)", self.refresh);
                 ui.selectable_value(&mut self.fps, self.refresh, name);
             });
+            row(ui, tr("Codec", "Кодек"), |ui| {
+                for encoder in &self.encoders {
+                    let (name, hint) = describe(*encoder);
+                    ui.selectable_value(&mut self.encoder, *encoder, name).on_hover_text(hint);
+                }
+            });
             row(ui, tr("Bitrate", "Битрейт"), |ui| {
                 ui.spacing_mut().interact_size.y = 24.0;
                 ui.spacing_mut().slider_width = ui.available_width() - 100.0;
@@ -177,6 +189,7 @@ impl Launcher {
             command.extend(["--sound".into(), source.to_string()]);
         }
         command.extend(["--bitrate".into(), self.bitrate.to_string()]);
+        command.extend(["--encoder".into(), argument(self.encoder).into()]);
         if let Some((id, _)) = &self.window {
             command.extend(["--window-id".into(), id.to_string()]);
         }
@@ -425,6 +438,36 @@ impl eframe::App for Launcher {
                 }
             });
         });
+    }
+}
+
+/// The name of an encoder and when to choose it.
+fn describe(encoder: Encoder) -> (&'static str, &'static str) {
+    match encoder {
+        Encoder::H264 => ("H.264", tr("Plays on every computer", "Покажет любой компьютер")),
+        Encoder::H265 => (
+            "H.265",
+            tr(
+                "A clearer picture at the same bitrate. The viewer may need \"HEVC Video Extensions\" from the Microsoft Store",
+                "Картинка чётче при том же битрейте. Зрителю могут понадобиться «Расширения для видео HEVC» из Microsoft Store",
+            ),
+        ),
+        Encoder::Cpu => (
+            tr("H.264 on the CPU", "H.264 на процессоре"),
+            tr(
+                "Does not use the encoder of the GPU, but takes CPU time from the game",
+                "Не занимает кодировщик видеокарты, но отнимает процессор у игры",
+            ),
+        ),
+    }
+}
+
+/// The same for the command line.
+fn argument(encoder: Encoder) -> &'static str {
+    match encoder {
+        Encoder::H264 => "h264",
+        Encoder::H265 => "h265",
+        Encoder::Cpu => "cpu",
     }
 }
 

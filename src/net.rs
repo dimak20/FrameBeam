@@ -22,7 +22,7 @@ use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 
 use crate::control::BitrateControl;
 use crate::lang::{t, tr};
-use crate::protocol::{ALPN, FrameHeader, Link, Packet, VideoInfo, now};
+use crate::protocol::{ALPN, Codec, FrameHeader, Link, Packet, VideoInfo, now};
 use crate::stats::Stats;
 
 const MAX_VIEWERS: usize = 8;
@@ -37,6 +37,8 @@ const QUEUE: usize = 16;
 const CLOSE_END: u32 = 0;
 const CLOSE_BAD_LINK: u32 = 1;
 const CLOSE_FULL: u32 = 2;
+/// The viewer says this to the streamer: there is nothing to play this video with.
+const CLOSE_NO_DECODER: u32 = 3;
 
 fn transport(bitrate: u32) -> Result<QuicTransportConfig> {
     // Everything in the send buffer is already getting old. Keep at most 0.4 s of video there.
@@ -258,6 +260,15 @@ async fn serve(
     broadcast.update_bitrate();
     // If the connection is closed, the reason is clearer than the error of writing to it.
     match connection.close_reason() {
+        Some(ConnectionError::ApplicationClosed(close))
+            if close.error_code == VarInt::from_u32(CLOSE_NO_DECODER) =>
+        {
+            Err(anyhow!(t!(
+                "their computer cannot play {}, choose H.264",
+                "на том компьютере нечем показать {}, выбери H.264",
+                info.codec
+            )))
+        }
         Some(ConnectionError::ApplicationClosed(_)) => {
             Err(anyhow!(t!("closed the player", "закрыл просмотр")))
         }
@@ -380,11 +391,13 @@ pub struct Video {
     pub skip: Arc<AtomicBool>,
 }
 
-/// The viewer side. `start` is called once, when the video parameters are known,
+/// The viewer side. `can_play` checks that this computer can decode the video.
+/// `start` is called once, when the video parameters are known,
 /// `on_audio` for every piece of sound, with the clock correction as the second argument.
 pub async fn watch(
     link: Link,
     stats: Arc<Stats>,
+    can_play: impl FnOnce(Codec) -> Result<()>,
     start: impl FnOnce(Video),
     on_audio: impl FnMut(&[u8], i64),
     stop: impl Future<Output = ()>,
@@ -394,7 +407,7 @@ pub async fn watch(
             || t!("failed to open a network port", "не удалось открыть сетевой порт"),
         )?;
     let result = tokio::select! {
-        result = receive_stream(&endpoint, link, stats, start, on_audio) => result,
+        result = receive_stream(&endpoint, link, stats, can_play, start, on_audio) => result,
         _ = stop => Ok(()),
     };
     // Say goodbye so that the streamer learns at once that we have left.
@@ -406,6 +419,7 @@ async fn receive_stream(
     endpoint: &Endpoint,
     link: Link,
     stats: Arc<Stats>,
+    can_play: impl FnOnce(Codec) -> Result<()>,
     start: impl FnOnce(Video),
     mut on_audio: impl FnMut(&[u8], i64),
 ) -> Result<()> {
@@ -445,6 +459,10 @@ async fn receive_stream(
         Err(error) => return Err(connection.close_reason().map_or(error, explain)),
     };
     let info = VideoInfo::from_bytes(info)?;
+    if let Err(error) = can_play(info.codec) {
+        connection.close(CLOSE_NO_DECODER.into(), b"no decoder");
+        return Err(error);
+    }
 
     let clock = Clock::default();
     clock.measure(&mut send, &mut receive, NO_FRAMES).await?;
@@ -618,7 +636,7 @@ mod tests {
     use anyhow::ensure;
     use std::sync::atomic::AtomicUsize;
 
-    const INFO: VideoInfo = VideoInfo { size: (1280, 720), fps: 100 };
+    const INFO: VideoInfo = VideoInfo { size: (1280, 720), fps: 100, codec: Codec::H264 };
 
     /// A real connection of two nodes on this PC, without the internet or a GPU.
     async fn pair() -> Result<(Endpoint, Link, Arc<Broadcast>)> {
@@ -640,6 +658,10 @@ mod tests {
             }
         });
         Ok((endpoint, link, broadcast))
+    }
+
+    fn any_codec(_: Codec) -> Result<()> {
+        Ok(())
     }
 
     fn packet(seq: u64, key: bool, size: usize) -> Packet {
@@ -702,7 +724,7 @@ mod tests {
             };
             let result = timeout(Duration::from_secs(20), async {
                 tokio::select! {
-                    result = receive_stream(&viewer, link, stats, start, |_, _| {}) => result,
+                    result = receive_stream(&viewer, link, stats, any_codec, start, |_, _| {}) => result,
                     result = collect => result,
                 }
             })
@@ -742,7 +764,7 @@ mod tests {
                 Ok(())
             };
             tokio::select! {
-                result = receive_stream(&viewer, link, Arc::default(), start, |_, _| {}) => result?,
+                result = receive_stream(&viewer, link, Arc::default(), any_codec, start, |_, _| {}) => result?,
                 result = send => { let _: Result<()> = result; }
             }
             host.close().await;
@@ -782,7 +804,7 @@ mod tests {
             let start = |opened: Video| video = Some(opened);
             let work = async {
                 tokio::select! {
-                    result = receive_stream(&viewer, link, Arc::default(), start, on_audio) => result,
+                    result = receive_stream(&viewer, link, Arc::default(), any_codec, start, on_audio) => result,
                     result = sender => result,
                     result = collect => result,
                 }
@@ -795,14 +817,47 @@ mod tests {
     }
 
     #[test]
+    fn streamer_learns_that_viewer_has_no_decoder() -> Result<()> {
+        run(async {
+            let host = Endpoint::builder(presets::Minimal)
+                .alpns(vec![ALPN.to_vec()])
+                .transport_config(transport(10_000_000)?)
+                .bind()
+                .await?;
+            let link = Link::new(host.addr())?;
+            let broadcast = Broadcast::new(10_000_000, None);
+            let info = VideoInfo { codec: Codec::H265, ..INFO };
+            let serving = async {
+                let incoming = host.accept().await.context("nobody came")?;
+                serve(incoming.await?, info, link.token, &broadcast).await
+            };
+            let viewer = Endpoint::bind(presets::Minimal).await?;
+            let refuse = |codec| match codec {
+                Codec::H265 => Err(anyhow!("no decoder")),
+                Codec::H264 => Ok(()),
+            };
+            let start = |_: Video| panic!("started without a decoder");
+            let watching =
+                receive_stream(&viewer, link.clone(), Arc::default(), refuse, start, |_, _| {});
+            let (served, watched) =
+                timeout(Duration::from_secs(20), async { tokio::join!(serving, watching) }).await?;
+            ensure!(watched.unwrap_err().to_string() == "no decoder");
+            let served = served.unwrap_err().to_string();
+            ensure!(served.contains("cannot play H.265"), "{served}");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn wrong_token_is_refused() -> Result<()> {
         run(async {
             let (host, link, broadcast) = pair().await?;
             let viewer = Endpoint::bind(presets::Minimal).await?;
             let link = Link { token: [0; 16], ..link };
             let start = |_: Video| panic!("let in without the secret");
-            let error =
-                receive_stream(&viewer, link, Arc::default(), start, |_, _| {}).await.unwrap_err();
+            let error = receive_stream(&viewer, link, Arc::default(), any_codec, start, |_, _| {})
+                .await
+                .unwrap_err();
             ensure!(error.to_string().contains("this link is not valid"), "{error:#}");
             ensure!(broadcast.viewers.lock().unwrap().is_empty());
             host.close().await;

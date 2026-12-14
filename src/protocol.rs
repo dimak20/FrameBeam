@@ -25,10 +25,38 @@ pub fn now() -> i64 {
     (START.get_or_init(Instant::now).elapsed().as_nanos() / 100) as i64
 }
 
+/// How the video is compressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Codec {
+    H264,
+    H265,
+}
+
+impl Codec {
+    /// Looks for a keyframe. The data consists of blocks, each one starts with
+    /// the bytes 00 00 01, and the next byte holds the type of the block.
+    pub fn is_keyframe(self, data: &[u8]) -> bool {
+        data.windows(4).filter(|w| w[..3] == [0, 0, 1]).any(|w| match self {
+            Codec::H264 => w[3] & 0x1F == 5,
+            Codec::H265 => (16..=21).contains(&(w[3] >> 1 & 0x3F)),
+        })
+    }
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoInfo {
     pub size: (u32, u32),
     pub fps: u32,
+    pub codec: Codec,
 }
 
 impl VideoInfo {
@@ -39,12 +67,27 @@ impl VideoInfo {
         bytes[0..4].copy_from_slice(&self.size.0.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.size.1.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.fps.to_le_bytes());
+        // The frame rate is small, so its last byte is always free. Versions before 0.5 have
+        // only H.264 and put zero there. They take anything else for a wrong frame rate
+        // and refuse to play, which is right: they cannot decode it.
+        bytes[11] = match self.codec {
+            Codec::H264 => 0,
+            Codec::H265 => 1,
+        };
         bytes
     }
 
-    pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Result<Self> {
+    pub fn from_bytes(mut bytes: [u8; Self::BYTES]) -> Result<Self> {
+        let codec = match std::mem::take(&mut bytes[11]) {
+            0 => Codec::H264,
+            1 => Codec::H265,
+            _ => bail!(t!(
+                "the streamer uses a newer video format, update the program",
+                "стример использует более новый формат видео, обнови программу"
+            )),
+        };
         let number = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        let info = Self { size: (number(0), number(4)), fps: number(8) };
+        let info = Self { size: (number(0), number(4)), fps: number(8), codec };
         let good_side = |side: u32| (16..=8192).contains(&side) && side.is_multiple_of(2);
         ensure!(
             good_side(info.size.0) && good_side(info.size.1) && (1..=1000).contains(&info.fps),
@@ -102,12 +145,6 @@ impl FrameHeader {
             encoded: i64::from_le_bytes(bytes[12..20].try_into().unwrap()),
         })
     }
-}
-
-/// Looks for an H.264 block of type 5 (IDR), that is, a keyframe.
-/// Each block starts with the bytes 00 00 01, and the type is in the low 5 bits of the next one.
-pub fn is_keyframe(data: &[u8]) -> bool {
-    data.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5)
 }
 
 /// The link for the viewer: the streamer's address and a random secret.
@@ -190,16 +227,31 @@ mod tests {
 
     #[test]
     fn video_info_round_trip_and_limits() {
-        let info = VideoInfo { size: (1920, 1080), fps: 200 };
+        let info = VideoInfo { size: (1920, 1080), fps: 200, codec: Codec::H265 };
+        assert_eq!(VideoInfo::from_bytes(info.to_bytes()).unwrap(), info);
+        let info = VideoInfo { codec: Codec::H264, ..info };
         assert_eq!(VideoInfo::from_bytes(info.to_bytes()).unwrap(), info);
         for bad in [
-            VideoInfo { size: (0, 1080), fps: 60 },
-            VideoInfo { size: (1921, 1080), fps: 60 },
-            VideoInfo { size: (1920, 100_000), fps: 60 },
-            VideoInfo { size: (1920, 1080), fps: 0 },
+            VideoInfo { size: (0, 1080), ..info },
+            VideoInfo { size: (1921, 1080), ..info },
+            VideoInfo { size: (1920, 100_000), ..info },
+            VideoInfo { fps: 0, ..info },
         ] {
             assert!(VideoInfo::from_bytes(bad.to_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn old_versions_understand_h264_and_refuse_h265() {
+        let info = VideoInfo { size: (1920, 1080), fps: 100, codec: Codec::H264 };
+        let fps = |info: VideoInfo| u32::from_le_bytes(info.to_bytes()[8..].try_into().unwrap());
+        assert_eq!(fps(info), 100);
+        // Before 0.5 everything above 1000 was an error.
+        assert!(fps(VideoInfo { codec: Codec::H265, ..info }) > 1000);
+        // A format from the future.
+        let mut bytes = info.to_bytes();
+        bytes[11] = 2;
+        assert!(VideoInfo::from_bytes(bytes).is_err());
     }
 
     #[test]
@@ -214,9 +266,13 @@ mod tests {
     #[test]
     fn finds_keyframe() {
         // SPS (7), PPS (8), IDR (5)
-        assert!(is_keyframe(&[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3]));
+        let key = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
+        assert!(Codec::H264.is_keyframe(&key));
         // An ordinary frame (1)
-        assert!(!is_keyframe(&[0, 0, 0, 1, 0x41, 5, 0x65]));
-        assert!(!is_keyframe(&[]));
+        assert!(!Codec::H264.is_keyframe(&[0, 0, 0, 1, 0x41, 5, 0x65]));
+        assert!(!Codec::H264.is_keyframe(&[]));
+        // H.265: VPS (32) and IDR (19), then an ordinary frame (1)
+        assert!(Codec::H265.is_keyframe(&[0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x26, 1]));
+        assert!(!Codec::H265.is_keyframe(&[0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x02, 1]));
     }
 }

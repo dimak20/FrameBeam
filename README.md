@@ -12,7 +12,7 @@ Show your screen or a single window to a friend via a link, at the full refresh 
 - **Any mix of sounds.** The sound of the window, a microphone, other programs or one output device, alone or together. By default a single window sends only its own sound, so a friend in a voice chat does not hear themselves.
 - **Preview.** You see what you are about to share before the stream starts.
 - **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
-- **Hardware encoding.** H.264 on the GPU, so the CPU stays free for the game.
+- **Choice of encoder.** H.264 or H.265 on the GPU, so the CPU stays free for the game. Or H.264 on the CPU, if the GPU cannot do it.
 
 ## Download
 
@@ -26,7 +26,7 @@ Get the latest version on the [Releases](https://github.com/dimak20/FrameBeam/re
 
 | | Stream | Watch |
 |---|---|---|
-| **Windows 10 (2004 or later), 11** | yes, needs a GPU with an H.264 encoder | yes |
+| **Windows 10 (2004 or later), 11** | yes | yes |
 | **Linux** | no | yes, needs [mpv](https://mpv.io) |
 
 So far it has been tested with an NVIDIA GPU only. AMD and Intel should work through the same Windows interface, but nobody has checked yet.
@@ -46,6 +46,16 @@ The player's title bar shows the latency and the route:
 - `direct`: the PCs talk to each other without a middleman.
 - `via relay`: a direct connection was not possible, so the encrypted traffic goes through a public [iroh](https://www.iroh.computer) relay. Expect a higher ping and a lower bitrate.
 
+### Which codec to choose
+
+| | When |
+|---|---|
+| **H.264** | By default. Every viewer can play it. |
+| **H.265** | When the network is slow: the picture is clearer at the same bitrate. The GPU must be able to encode it. A viewer on Windows needs "HEVC Video Extensions" from the Microsoft Store. Both sides need version 0.5 or later. |
+| **H.264 on the CPU** | When the GPU has no encoder or it is busy, for example with a recording. It takes CPU time from the game and gives 172 FPS at most. |
+
+If the GPU has no H.264 encoder, the program switches to the CPU by itself.
+
 ### Command line
 
 ```
@@ -57,6 +67,7 @@ framebeam stream --sound all --sound mic
 framebeam stream --window genshin --sound window --sound mic --sound discord
                                       a window with its sound, the microphone and Discord
 framebeam sounds                      list the sounds
+framebeam stream --encoder h265       another codec: h264, h265 or cpu
 framebeam view <LINK>                 watch
 framebeam test --pattern --fps 200    check the GPU without the network
 ```
@@ -113,11 +124,11 @@ To make a `.deb` package, run `cargo install cargo-deb`, then `cargo deb`.
 ## How it works
 
 ```
-screen -> Windows Graphics Capture -> H.264 on the GPU -> iroh (QUIC) -> decoder -> window
-sound  -> WASAPI -> mixer          -> Opus             -> iroh (QUIC) -> speakers
+screen -> Windows Graphics Capture -> H.264 or H.265 -> iroh (QUIC) -> decoder -> window
+sound  -> WASAPI -> mixer          -> Opus           -> iroh (QUIC) -> speakers
 ```
 
-- Frames stay in GPU memory from capture to encoding.
+- Frames stay in GPU memory from capture to encoding, unless the CPU encodes them.
 - Video is sent in groups that start with a keyframe. If the network cannot keep up, the rest of the group is dropped and a fresh one begins, so the delay does not build up.
 - Several sounds are added up by the time they were captured: Windows delivers the sound of a program about 30 ms later than a microphone.
 - Sound goes in separate 5 ms packets. A lost packet is concealed instead of being sent again.

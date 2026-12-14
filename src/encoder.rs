@@ -1,4 +1,5 @@
-//! The streamer side: BGRA frame -> NV12 -> hardware H.264.
+//! The streamer side: BGRA frame -> NV12 -> H.264 or H.265 on the GPU.
+//! If the GPU cannot do it, cpu_encoder.rs does.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::*;
@@ -18,13 +19,15 @@ use windows::core::{GUID, Interface, PWSTR};
 
 use crate::d3d::{self, Converter};
 use crate::lang::{t, tr};
-use crate::protocol::{Packet, VideoInfo, is_keyframe, now};
-use crate::spawn;
+use crate::protocol::{Codec, Packet, VideoInfo, now};
 use crate::stats::Stats;
+use crate::{cpu_encoder, spawn};
 
 /// What to encode, how, and where to send the result.
 pub struct Job {
     pub info: VideoInfo,
+    /// Encode on the CPU even if the GPU can do it.
+    pub cpu: bool,
     /// Can be changed on the fly, the encoder picks it up.
     pub bitrate: Arc<AtomicU32>,
     /// The source delivers frames more often than needed, the extra ones must be skipped.
@@ -36,14 +39,14 @@ pub struct Job {
     pub stats: Arc<Stats>,
 }
 
-struct Frame {
-    texture: Arc<ID3D11Texture2D>,
-    captured: i64,
+pub struct Frame {
+    pub texture: Arc<ID3D11Texture2D>,
+    pub captured: i64,
 }
 
 /// Everything that can arrive at the encoder thread. An `enum` in Rust can carry data,
 /// and `match` makes us handle every variant.
-enum Message {
+pub enum Message {
     Frame(Frame),
     NeedInput,
     HaveOutput,
@@ -55,7 +58,7 @@ const POOL_SIZE: usize = 8;
 /// If the screen does not change for this long, we repeat the last frame. Otherwise a new
 /// viewer would see an empty window until something moves on the screen. It also makes
 /// a still picture sharper: every repeat spends a new portion of the bitrate.
-const IDLE: Duration = Duration::from_millis(100);
+pub const IDLE: Duration = Duration::from_millis(100);
 
 /// Takes frames from the source and passes them to the encoder.
 pub struct FrameSender {
@@ -110,7 +113,12 @@ impl FrameSender {
             limiter: job.limit_fps.then(|| Limiter::new(job.info.fps)),
         };
         spawn(tr("encoder", "кодировщик"), move || {
-            encode_loop(device, job, messages, inbox)
+            if job.cpu {
+                return cpu_encoder::run(&device, job, &inbox);
+            }
+            let (encoder, name) = find_gpu_encoder(job.info.codec)?;
+            println!("{}", t!("Encoder: {name}", "Кодировщик: {name}"));
+            encode_loop(device, &encoder, job, messages, inbox)
         });
         Ok(sender)
     }
@@ -165,13 +173,14 @@ impl<T> Shared<T> {
 
 fn encode_loop(
     device: ID3D11Device,
+    activate: &IMFActivate,
     mut job: Job,
     messages: Sender<Message>,
     inbox: Receiver<Message>,
 ) -> Result<()> {
     let manager = d3d::device_manager(&device)?;
     let mut bitrate = job.bitrate.load(Relaxed);
-    let encoder = create_encoder(&manager, job.info, bitrate)?;
+    let encoder = create_encoder(activate, &manager, job.info, bitrate)?;
     let codec: ICodecAPI = encoder.cast()?;
 
     // The encoder itself tells when it needs a frame and when a result is ready.
@@ -235,18 +244,7 @@ fn encode_loop(
                     let frame = in_flight.pop_front().with_context(|| {
                         t!("unexpected frame from the encoder", "лишний кадр от кодировщика")
                     })?;
-                    job.stats.encoded.add(1);
-                    job.stats.bytes.add(data.len() as u64);
-                    let encoded = now();
-                    job.stats.encode_time.add((encoded - frame.captured) as u64);
-                    (job.sink)(Packet {
-                        seq,
-                        key: is_keyframe(&data),
-                        captured: frame.captured,
-                        encoded,
-                        received: encoded,
-                        data,
-                    })?;
+                    job.deliver(seq, frame.captured, data)?;
                     seq += 1;
                 }
             }
@@ -255,42 +253,63 @@ fn encode_loop(
         if free_slots > 0
             && let Some(frame) = pending.take()
         {
-            // Small changes are skipped so as not to disturb the encoder for nothing.
-            let wanted = job.bitrate.load(Relaxed);
-            if wanted.abs_diff(bitrate) > bitrate / 50 {
-                let value = wanted.into();
-                if let Err(error) =
-                    unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }
-                {
-                    println!(
-                        "{}",
-                        t!(
-                            "Cannot change the bitrate on the fly: {error}",
-                            "Битрейт на ходу не меняется: {error}"
-                        )
-                    );
-                }
-                bitrate = wanted;
-            }
+            adjust(&codec, &job, &mut bitrate)?;
             let sample = wrap_texture(&frame, job.info.fps)?;
-            unsafe {
-                if job.keyframe.swap(false, Relaxed) {
-                    codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into()).with_context(
-                        || {
-                            t!(
-                                "the encoder cannot produce a keyframe on request",
-                                "кодировщик не умеет делать ключевой кадр по запросу"
-                            )
-                        },
-                    )?;
-                }
-                encoder.ProcessInput(0, &sample, 0)?;
-            }
+            unsafe { encoder.ProcessInput(0, &sample, 0)? };
             free_slots -= 1;
             last = Some(frame.texture.clone());
             in_flight.push_back(frame);
         }
     }
+}
+
+impl Job {
+    /// Passes a compressed frame on.
+    pub fn deliver(&mut self, seq: u64, captured: i64, data: Vec<u8>) -> Result<()> {
+        self.stats.encoded.add(1);
+        self.stats.bytes.add(data.len() as u64);
+        let encoded = now();
+        self.stats.encode_time.add((encoded - captured) as u64);
+        (self.sink)(Packet {
+            seq,
+            key: self.info.codec.is_keyframe(&data),
+            captured,
+            encoded,
+            received: encoded,
+            data,
+        })
+    }
+}
+
+/// Carries out the orders from the network before the next frame.
+/// `bitrate` is the one that the encoder works with now.
+pub fn adjust(codec: &ICodecAPI, job: &Job, bitrate: &mut u32) -> Result<()> {
+    // Small changes are skipped so as not to disturb the encoder for nothing.
+    let wanted = job.bitrate.load(Relaxed);
+    if wanted.abs_diff(*bitrate) > *bitrate / 50 {
+        let value = wanted.into();
+        if let Err(error) = unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) } {
+            println!(
+                "{}",
+                t!(
+                    "Cannot change the bitrate on the fly: {error}",
+                    "Битрейт на ходу не меняется: {error}"
+                )
+            );
+        }
+        *bitrate = wanted;
+    }
+    if job.keyframe.swap(false, Relaxed) {
+        unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into()) }.with_context(
+            || {
+                t!(
+                    "the encoder cannot produce a keyframe on request",
+                    "кодировщик не умеет делать ключевой кадр по запросу"
+                )
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Gives the texture to the encoder without copying it to ordinary memory.
@@ -327,7 +346,7 @@ fn take_output(encoder: &IMFTransform) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn read_sample(sample: &IMFSample) -> Result<Vec<u8>> {
+pub fn read_sample(sample: &IMFSample) -> Result<Vec<u8>> {
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let (mut data, mut len) = (std::ptr::null_mut(), 0);
@@ -335,6 +354,14 @@ fn read_sample(sample: &IMFSample) -> Result<Vec<u8>> {
         let bytes = std::slice::from_raw_parts(data, len as usize).to_vec();
         buffer.Unlock()?;
         Ok(bytes)
+    }
+}
+
+/// What Media Foundation calls this codec.
+pub fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::H265 => MFVideoFormat_HEVC,
     }
 }
 
@@ -354,19 +381,25 @@ pub fn video_type(subtype: &GUID, info: VideoInfo) -> Result<IMFMediaType> {
 }
 
 fn create_encoder(
+    activate: &IMFActivate,
     manager: &IMFDXGIDeviceManager,
     info: VideoInfo,
     bitrate: u32,
 ) -> Result<IMFTransform> {
-    let (activate, name) = find_hardware_encoder()?;
-    println!("{}", t!("Encoder: {name}", "Кодировщик: {name}"));
     unsafe {
         let encoder: IMFTransform = activate.ActivateObject()?;
         let attributes = encoder.GetAttributes()?;
         attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
         attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
         encoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+        configure(&encoder, info, bitrate)?;
+        Ok(encoder)
+    }
+}
 
+/// Settings and formats, the same for the GPU and the CPU.
+pub fn configure(encoder: &IMFTransform, info: VideoInfo, bitrate: u32) -> Result<()> {
+    unsafe {
         // Settings for minimal latency. What is supported depends on the GPU,
         // so a refusal is not fatal, but it is worth knowing about.
         let codec: ICodecAPI = encoder.cast()?;
@@ -399,52 +432,68 @@ fn create_encoder(
         // and does not produce them anyway, so a refusal is normal here.
         let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &0u32.into());
 
-        let output = video_type(&MFVideoFormat_H264, info)?;
+        let output = video_type(&subtype(info.codec), info)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        let profile = match info.codec {
+            Codec::H264 => eAVEncH264VProfile_High.0,
+            Codec::H265 => eAVEncH265VProfile_Main_420_8.0,
+        };
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
         encoder.SetOutputType(0, &output, 0).with_context(|| {
-            t!("the encoder rejected the H.264 format", "кодировщик не принял формат H.264")
+            let codec = info.codec;
+            t!("the encoder rejected the {codec} format", "кодировщик не принял формат {codec}")
         })?;
         encoder
             .SetInputType(0, &video_type(&MFVideoFormat_NV12, info)?, 0)
             .with_context(|| t!("the encoder rejected NV12", "кодировщик не принял NV12"))?;
-        Ok(encoder)
+        Ok(())
     }
 }
 
-fn find_hardware_encoder() -> Result<(IMFActivate, String)> {
+/// The encoder of the GPU and its name.
+fn find_gpu_encoder(codec: Codec) -> Result<(IMFActivate, String)> {
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    let formats = (MFVideoFormat_NV12, subtype(codec));
+    let found = find_transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, formats)?;
+    found.into_iter().next().with_context(|| {
+        t!("the GPU cannot encode {codec}", "видеокарта не умеет сжимать в {codec}")
+    })
+}
+
+/// Reports in advance if the GPU cannot encode this, before anyone gets the link.
+pub fn check_gpu(codec: Codec) -> Result<()> {
+    find_gpu_encoder(codec).map(|_| ())
+}
+
+/// Encoders and decoders that Windows knows, the best ones first.
+pub fn find_transforms(
+    category: GUID,
+    flags: MFT_ENUM_FLAG,
+    (input, output): (GUID, GUID),
+) -> Result<Vec<(IMFActivate, String)>> {
     let kind =
         |subtype| MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
     unsafe {
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0;
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&kind(MFVideoFormat_NV12)),
-            Some(&kind(MFVideoFormat_H264)),
-            &mut list,
-            &mut count,
-        )?;
-        if count == 0 {
-            bail!(t!(
-                "no hardware H.264 encoder found, check the GPU driver",
-                "аппаратный кодировщик H.264 не найден, проверь драйвер видеокарты"
-            ));
+        let (input, output) = (kind(input), kind(output));
+        MFTEnumEx(category, flags, Some(&input), Some(&output), &mut list, &mut count)?;
+        if list.is_null() {
+            return Ok(Vec::new());
         }
         // Take every element so that the extra ones are released, and then the array itself.
         let found: Vec<_> = (0..count as usize).filter_map(|i| list.add(i).read()).collect();
         CoTaskMemFree(Some(list as *const c_void));
-        let activate = found
+        found
             .into_iter()
-            .next()
-            .with_context(|| t!("the encoder list is empty", "пустой список кодировщиков"))?;
-
-        let (mut text, mut len) = (PWSTR::null(), 0);
-        activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut len)?;
-        let name = text.to_string()?;
-        CoTaskMemFree(Some(text.0 as *const c_void));
-        Ok((activate, name))
+            .map(|activate| {
+                let (mut text, mut len) = (PWSTR::null(), 0);
+                activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut len)?;
+                let name = text.to_string();
+                CoTaskMemFree(Some(text.0 as *const c_void));
+                Ok((activate, name?))
+            })
+            .collect()
     }
 }
 

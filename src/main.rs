@@ -1,7 +1,7 @@
 //! P2P screen streamer. Stream from Windows, watch on Windows and Linux.
 //!
 //! The path of a frame:
-//!   source.rs (capture) -> encoder.rs (H.264) -> net.rs (iroh) -> viewer.rs (window)
+//!   source.rs (capture) -> encoder.rs or cpu_encoder.rs -> net.rs (iroh) -> viewer.rs (window)
 //! The path of sound:
 //!   sound_capture.rs (capture) -> mixer.rs (if there are several) -> audio.rs (Opus) -> net.rs (iroh) -> audio.rs (speakers)
 //! Without arguments the window with buttons opens (gui).
@@ -27,6 +27,8 @@ mod sync;
 #[cfg(windows)]
 #[path = "windows_app.rs"]
 mod app;
+#[cfg(windows)]
+mod cpu_encoder;
 #[cfg(windows)]
 mod d3d;
 #[cfg(windows)]
@@ -157,6 +159,20 @@ struct VideoArgs {
     #[arg(help = tr("Bitrate in Mbit/s. For a stream this is the maximum: it drops by itself if the network is slow", "Битрейт в Мбит/с. Для стрима это максимум: если сеть не успевает, он снизится сам"))]
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=500))]
     bitrate: u32,
+    #[arg(help = tr(
+        "How to compress the video: h264 plays everywhere, h265 looks better at the same bitrate but not every viewer can play it, cpu is H.264 without the GPU",
+        "Чем сжимать видео: h264 играет везде, h265 при том же битрейте чётче, но покажет его не каждый компьютер, cpu – это H.264 без видеокарты",
+    ))]
+    #[arg(long, value_enum, default_value_t = Encoder::H264)]
+    encoder: Encoder,
+}
+
+/// How to compress the video.
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Encoder {
+    H264,
+    H265,
+    Cpu,
 }
 
 /// Prints an error and exits.

@@ -19,18 +19,18 @@ use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
 
 use crate::audio::Player;
-use crate::encoder::Job;
+use crate::encoder::{self, Job};
 use crate::lang::{t, tr};
 use crate::net::{self, Broadcast, Video};
 pub use crate::preview::Preview;
-use crate::protocol::{Link, VideoInfo};
+use crate::protocol::{Codec, Link, VideoInfo};
 use crate::sound::{Named, SoundSource};
 use crate::sound_capture;
 use crate::source::{self, Source};
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
 use crate::window::{self, Options};
-use crate::{StreamArgs, VideoArgs, link_prefix, spawn, viewer};
+use crate::{Encoder, StreamArgs, VideoArgs, cpu_encoder, link_prefix, spawn, viewer};
 
 /// The program is built without a console so that no black window flashes on a double click.
 /// But if it was started from a terminal, attach to it so that the text is visible.
@@ -43,8 +43,17 @@ pub fn init_thread() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 
-/// Finds what we were asked to show.
-fn find_source(args: &VideoArgs) -> Result<(Source, VideoInfo, bool)> {
+/// What was asked for, checked against what this computer can do.
+struct Plan {
+    source: Source,
+    info: VideoInfo,
+    /// The source is faster than needed, so some frames must be skipped.
+    limit_fps: bool,
+    /// Encode on the CPU.
+    cpu: bool,
+}
+
+fn plan(args: &VideoArgs) -> Result<Plan> {
     let monitor =
         Monitor::primary().with_context(|| t!("no monitor found", "монитор не найден"))?;
     let source = if args.window_id.is_some() {
@@ -56,36 +65,65 @@ fn find_source(args: &VideoArgs) -> Result<(Source, VideoInfo, bool)> {
     } else {
         Source::Screen(monitor)
     };
-    let (width, height) = source.size()?;
+    let (codec, cpu) = choose_codec(args.encoder)?;
+
     // Windows delivers the picture no more often than the monitor refreshes, even if the game is faster.
     let refresh = monitor.refresh_rate()?;
-    let (fps, limit_fps) = match (args.fps, source) {
-        (fps, Source::Pattern) => (fps.unwrap_or(200), false),
-        (Some(fps), _) if fps < refresh => (fps, true),
-        (Some(fps), _) if fps > refresh => {
-            println!(
-                "{}",
-                t!(
-                    "The monitor runs at {refresh} Hz, so {refresh} FPS is the maximum",
-                    "Монитор работает на {refresh} Гц, больше {refresh} FPS с него не получить"
-                )
-            );
-            (refresh, false)
-        }
-        _ => (refresh, false),
+    let (default, mut max) = match source {
+        Source::Pattern => (200, u32::MAX),
+        _ => (refresh, refresh),
     };
+    let wanted = args.fps.unwrap_or(default);
+    if wanted > max {
+        println!(
+            "{}",
+            t!(
+                "The monitor runs at {refresh} Hz, so {refresh} FPS is the maximum",
+                "Монитор работает на {refresh} Гц, больше {refresh} FPS с него не получить"
+            )
+        );
+    }
+    let mut fps = wanted.min(max);
+    if cpu && fps > cpu_encoder::MAX_FPS {
+        max = fps;
+        fps = cpu_encoder::MAX_FPS;
+        println!(
+            "{}",
+            t!(
+                "The CPU encoder gives {fps} FPS at most",
+                "Кодировщик на процессоре даёт не больше {fps} FPS"
+            )
+        );
+    }
+    // The test pattern is drawn exactly at the given rate.
+    let limit_fps = fps < max && !matches!(source, Source::Pattern);
+
+    let (width, height) = source.size()?;
     // The codec needs even sizes, `& !1` drops the last bit.
-    let info = VideoInfo { size: (width & !1, height & !1), fps };
+    let info = VideoInfo { size: (width & !1, height & !1), fps, codec };
     let (width, height) = info.size;
     println!(
         "{}",
         t!(
-            "{width}x{height}, {fps} FPS, {} Mbit/s",
-            "{width}x{height}, {fps} FPS, {} Мбит/с",
+            "{width}x{height}, {fps} FPS, {} Mbit/s, {codec}",
+            "{width}x{height}, {fps} FPS, {} Мбит/с, {codec}",
             args.bitrate
         )
     );
-    Ok((source, info, limit_fps))
+    Ok(Plan { source, info, limit_fps, cpu })
+}
+
+/// The codec and whether to encode on the CPU.
+fn choose_codec(encoder: Encoder) -> Result<(Codec, bool)> {
+    Ok(match encoder {
+        Encoder::Cpu => (Codec::H264, true),
+        Encoder::H265 => {
+            encoder::check_gpu(Codec::H265)?;
+            (Codec::H265, false)
+        }
+        // A stream on the CPU is better than no stream.
+        Encoder::H264 => (Codec::H264, encoder::check_gpu(Codec::H264).is_err()),
+    })
 }
 
 fn find_window(text: &str) -> Result<Window> {
@@ -115,6 +153,16 @@ fn find_window(text: &str) -> Result<Window> {
 /// Refresh rate of the primary monitor.
 pub fn refresh_rate() -> Option<u32> {
     Monitor::primary().ok()?.refresh_rate().ok()
+}
+
+/// Encoders for the list in the interface. Those that will not work are left out.
+pub fn encoders() -> Vec<Encoder> {
+    let h265 = start_media().and_then(|()| encoder::check_gpu(Codec::H265)).is_ok();
+    let mut found = vec![Encoder::H264, Encoder::Cpu];
+    if h265 {
+        found.insert(1, Encoder::H265);
+    }
+    found
 }
 
 /// Windows for the list in the interface: number and label.
@@ -178,7 +226,7 @@ fn would_echo(link: &Link) -> bool {
 /// Shares the screen via a link.
 pub fn stream(args: StreamArgs) -> Result<()> {
     start_media()?;
-    let (source, info, limit_fps) = find_source(&args.video)?;
+    let Plan { source, info, limit_fps, cpu } = plan(&args.video)?;
     let bitrate = args.video.bitrate * 1_000_000;
     let window = match source {
         Source::Window(window) => Some(window.process_id()?),
@@ -203,6 +251,7 @@ pub fn stream(args: StreamArgs) -> Result<()> {
     let sink = broadcast.clone();
     let job = Job {
         info,
+        cpu,
         bitrate: broadcast.bitrate.clone(),
         limit_fps,
         sink: Box::new(move |packet| {
@@ -313,7 +362,8 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool) -> Result<()> {
                     player.receive(data, offset);
                 }
             };
-            net::run(net::watch(link, stats, start, on_audio, wait(stopped)))
+            let can_play = |codec| viewer::find_decoder(codec).map(|_| ());
+            net::run(net::watch(link, stats, can_play, start, on_audio, wait(stopped)))
         }));
     })?;
 
@@ -332,7 +382,7 @@ async fn wait(stopped: oneshot::Receiver<()>) {
 /// The same video path but without the network: to test the GPU.
 pub fn test(args: VideoArgs, seconds: Option<u64>) -> Result<()> {
     start_media()?;
-    let (source, info, limit_fps) = find_source(&args)?;
+    let Plan { source, info, limit_fps, cpu } = plan(&args)?;
     let stats = Arc::new(Stats::default());
 
     // The queue is short: if the window cannot keep up, frames are dropped before encoding
@@ -340,6 +390,7 @@ pub fn test(args: VideoArgs, seconds: Option<u64>) -> Result<()> {
     let (sender, receiver) = sync_channel(2);
     let job = Job {
         info,
+        cpu,
         bitrate: Arc::new((args.bitrate * 1_000_000).into()),
         limit_fps,
         sink: Box::new(move |packet| {
