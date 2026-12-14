@@ -22,7 +22,8 @@ use crate::encoder::Job;
 use crate::lang::{t, tr};
 use crate::net::{self, Broadcast, Video};
 use crate::protocol::{Link, VideoInfo};
-use crate::sound_capture::{self, Sound};
+use crate::sound::{Named, SoundSource};
+use crate::sound_capture;
 use crate::source::{self, Source};
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
@@ -126,18 +127,41 @@ pub fn windows() -> Vec<(isize, String)> {
     found.into_iter().map(|(window, label)| (window.as_raw_hwnd() as isize, label)).collect()
 }
 
+/// Programs, output devices and microphones for the list in the interface.
+pub fn sounds() -> Vec<Named> {
+    sound_capture::list().unwrap_or_default()
+}
+
+/// Prints the sounds the way they can be passed to `--sound`.
+pub fn print_sounds() -> Result<()> {
+    init_thread();
+    println!("{}\n{}", SoundSource::All, SoundSource::Window);
+    for (source, label) in sound_capture::list()? {
+        println!(
+            "{}",
+            match source {
+                SoundSource::Output(_) => SoundSource::Output(label),
+                SoundSource::Mic(_) => SoundSource::Mic(label),
+                _ => SoundSource::App(label),
+            }
+        );
+    }
+    Ok(())
+}
+
 fn start_media() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
     Ok(())
 }
 
-/// Name of the system mark "this computer is streaming all its sounds".
+/// Name of the system mark "this computer is streaming sounds that include its own speakers".
 fn marker_name(link: &Link) -> HSTRING {
     format!("Local\\framebeam-{}", link.addr.id).into()
 }
 
-/// The stream comes from this same computer and captures all its sounds. If the viewer
-/// plays them, they get back into the stream, and a growing echo appears.
+/// The stream comes from this same computer and captures everything it plays (or the microphone
+/// next to its speakers). If the viewer plays that, it gets back into the stream,
+/// and a growing echo appears.
 fn would_echo(link: &Link) -> bool {
     match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &marker_name(link)) } {
         Ok(marker) => {
@@ -155,12 +179,22 @@ pub fn stream(args: StreamArgs) -> Result<()> {
     start_media()?;
     let (source, info, limit_fps) = find_source(&args.video)?;
     let bitrate = args.video.bitrate * 1_000_000;
-    let sound = match source {
-        _ if args.no_audio => None,
-        Source::Window(window) => Some(Sound::Only(window.process_id()?)),
-        // The window with buttons may have started a viewer too, so we exclude all of it.
-        _ => Some(Sound::AllExcept(args.launcher.unwrap_or(std::process::id()))),
+    let window = match source {
+        Source::Window(window) => Some(window.process_id()?),
+        _ => None,
     };
+    let mut wanted = args.sound;
+    if wanted.is_empty() && !args.no_audio {
+        wanted.push(if window.is_some() { SoundSource::Window } else { SoundSource::All });
+    }
+    // The window with buttons may have started a viewer too, so we exclude all of it.
+    let launcher = args.launcher.unwrap_or(std::process::id());
+    init_thread();
+    let sounds = sound_capture::find(&wanted, window, launcher)?;
+    if !sounds.is_empty() {
+        let labels: Vec<_> = sounds.iter().map(|sound| sound.label.as_str()).collect();
+        println!("{}", t!("Sound: {}", "Звук: {}", labels.join(" + ")));
+    }
     let stats = Arc::new(Stats::default());
     let slow_down = args.slow_down.map(|mbit| mbit * 1_000_000);
     let broadcast = Arc::new(Broadcast::new(bitrate, slow_down));
@@ -180,7 +214,7 @@ pub fn stream(args: StreamArgs) -> Result<()> {
     let audio = broadcast.clone();
     let (ended, source_ended) = oneshot::channel();
     let on_link = |link: &Link| {
-        if let Some(Sound::AllExcept(_)) = sound {
+        if sounds.iter().any(|sound| sound.would_echo()) {
             // The mark lives while this process runs, Windows removes it by itself.
             if let Err(error) = unsafe { CreateMutexW(None, false, &marker_name(link)) } {
                 println!(
@@ -203,9 +237,9 @@ pub fn stream(args: StreamArgs) -> Result<()> {
             let _ = ended.send(());
             Ok(())
         });
-        if let Some(sound) = sound {
+        if !sounds.is_empty() {
             spawn(tr("audio", "звук"), move || {
-                sound_capture::run(sound, |data| audio.send_audio(data))
+                sound_capture::run(sounds, |data| audio.send_audio(data))
             });
         }
     };

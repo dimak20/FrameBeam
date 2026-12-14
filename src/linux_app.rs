@@ -13,6 +13,7 @@ use crate::audio::Player;
 use crate::lang::t;
 use crate::net::{self, Video};
 use crate::protocol::{Link, VideoInfo};
+use crate::sound::Named;
 use crate::spawn;
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
@@ -23,6 +24,10 @@ const FRAME_END: [u8; 6] = [0, 0, 0, 1, 0x09, 0xF0];
 
 /// Streaming from Linux is not possible, so there is nothing to list.
 pub fn windows() -> Vec<(isize, String)> {
+    Vec::new()
+}
+
+pub fn sounds() -> Vec<Named> {
     Vec::new()
 }
 

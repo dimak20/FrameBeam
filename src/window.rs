@@ -12,8 +12,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 use crate::lang::{t, tr};
 use crate::stats::{Reporter, Side, Stats};
@@ -79,7 +80,11 @@ pub fn run(options: Options, stats: Arc<Stats>, on_ready: impl FnOnce(Target)) -
 
 impl<F: FnOnce(Target)> App<F> {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        // Number 1 is the icon of the exe itself, build.rs puts it there.
+        let icon = |size| Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok();
         let attributes = Window::default_attributes()
+            .with_window_icon(icon(16))
+            .with_taskbar_icon(icon(32))
             .with_title(t!("FrameBeam | connecting…", "FrameBeam | подключение…"))
             .with_inner_size(PhysicalSize::new(1280, 720));
         let window = event_loop.create_window(attributes)?;

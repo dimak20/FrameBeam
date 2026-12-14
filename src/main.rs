@@ -3,7 +3,7 @@
 //! The path of a frame:
 //!   source.rs (capture) -> encoder.rs (H.264) -> net.rs (iroh) -> viewer.rs (window)
 //! The path of sound:
-//!   sound_capture.rs (capture) -> audio.rs (Opus) -> net.rs (iroh) -> audio.rs (speakers)
+//!   sound_capture.rs (capture) -> mixer.rs (if there are several) -> audio.rs (Opus) -> net.rs (iroh) -> audio.rs (speakers)
 //! Without arguments the window with buttons opens (gui.rs).
 
 // Without this line a black console would hang next to the window on Windows.
@@ -15,8 +15,10 @@ mod audio;
 mod control;
 mod gui;
 mod lang;
+mod mixer;
 mod net;
 mod protocol;
+mod sound;
 mod stats;
 mod sync;
 
@@ -49,6 +51,8 @@ use clap::{Parser, Subcommand};
 
 use lang::{t, tr};
 use protocol::Link;
+#[cfg(windows)]
+use sound::SoundSource;
 
 /// The line with the link starts with this. The window with buttons finds the link by it.
 fn link_prefix() -> &'static str {
@@ -93,6 +97,9 @@ enum Action {
     #[command(about = tr("List the windows that can be streamed", "Показать список окон, которые можно стримить"))]
     #[cfg(windows)]
     Windows,
+    #[command(about = tr("List the sounds that can be streamed", "Показать список звуков, которые можно передавать"))]
+    #[cfg(windows)]
+    Sounds,
     #[command(about = tr("Test capture, encoding and output on this PC, without the network", "Проверить захват, кодирование и вывод на этом ПК, без сети"))]
     #[cfg(windows)]
     Test {
@@ -109,8 +116,14 @@ enum Action {
 struct StreamArgs {
     #[command(flatten)]
     video: VideoArgs,
+    #[arg(help = tr(
+        "What sound to send, can be repeated: all, window, mic, mic:NAME, output:NAME (all that plays on a device), app:NAME. A part of the name is enough. Default: the sound of the window, or all if the whole screen is shared",
+        "Какой звук передавать, можно указать несколько раз: all (весь), window (окна), mic, mic:ИМЯ, output:ИМЯ (всё, что играет на устройстве), app:ИМЯ. Достаточно части имени. По умолчанию звук окна, а для всего экрана весь звук",
+    ))]
+    #[arg(long, value_name = tr("SOURCE", "ИСТОЧНИК"))]
+    sound: Vec<SoundSource>,
     #[arg(help = tr("Do not send sound", "Не передавать звук"))]
-    #[arg(long)]
+    #[arg(long, conflicts_with = "sound")]
     no_audio: bool,
     #[arg(help = tr("Stop after this many seconds", "Остановиться через столько секунд"))]
     #[arg(long)]
@@ -187,6 +200,8 @@ fn main() {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Some(Action::Sounds) => app::print_sounds(),
         #[cfg(windows)]
         Some(Action::Test { video, seconds }) => app::test(video, seconds),
     };

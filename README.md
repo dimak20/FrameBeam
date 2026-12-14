@@ -9,7 +9,7 @@ Show your screen or a single window to a friend via a link, at the full refresh 
 - **High frame rate.** As many FPS as your monitor refreshes, with no 60 FPS cap.
 - **One file.** The same program streams and watches. Nothing to install on Windows.
 - **Peer-to-peer.** The connection is encrypted and goes directly whenever the network allows it.
-- **Sound.** A single window sends only its own sound, so a friend in a voice chat does not hear themselves.
+- **Any mix of sounds.** The sound of the window, a microphone, other programs or one output device, alone or together. By default a single window sends only its own sound, so a friend in a voice chat does not hear themselves.
 - **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
 - **Hardware encoding.** H.264 on the GPU, so the CPU stays free for the game.
 
@@ -28,7 +28,7 @@ So far it has been tested with an NVIDIA GPU only. AMD and Intel should work thr
 
 ## How to use
 
-1. Run the program, choose the whole screen or a window, and press **Start streaming**.
+1. Run the program, choose the whole screen or a window, tick the sounds, and press **Start streaming**.
 2. Copy the link and send it to a friend.
 3. The friend runs the same program, pastes the link and presses **Connect**.
 
@@ -45,6 +45,11 @@ The player's title bar shows the latency and the route:
 framebeam stream                      share the whole screen
 framebeam stream --window genshin     share one window, by part of its title
 framebeam windows                     list the windows
+framebeam stream --sound all --sound mic
+                                      whole screen, all sounds and the microphone
+framebeam stream --window genshin --sound window --sound mic --sound discord
+                                      a window with its sound, the microphone and Discord
+framebeam sounds                      list the sounds
 framebeam view <LINK>                 watch
 framebeam test --pattern --fps 200    check the GPU without the network
 ```
@@ -56,7 +61,10 @@ framebeam test --pattern --fps 200    check the GPU without the network
 - **The monitor is the limit.** Windows hands over the picture of a window no more often than the monitor refreshes. A game running at 200 FPS on a 100 Hz monitor is streamed at 100 FPS.
 - **Limit the FPS in the game.** If the game takes the whole GPU, there is little left for the stream.
 - **Sound lags by about 0.1 s,** and the picture is held back to match it. `framebeam view <LINK> --no-sync` shows the picture immediately.
-- **Watching on the same PC** works, but without sound when the whole screen is shared. Otherwise it would echo.
+- **Wear headphones when you send a microphone,** otherwise it picks up the speakers, and the viewer hears everything twice.
+- **The microphone of Bluetooth headphones** switches them to headset mode, which sounds much worse. This is how Bluetooth works, so prefer another microphone.
+- **A program appears in the list of sounds** after it has played something, like in the Windows volume mixer.
+- **Watching on the same PC** works, but there is no sound if the stream includes all sounds, an output device or a microphone. Otherwise it would echo.
 - **Windows may warn** about an unknown publisher, because the program is not signed.
 
 ## Performance
@@ -96,11 +104,12 @@ cargo build --release
 
 ```
 screen -> Windows Graphics Capture -> H.264 on the GPU -> iroh (QUIC) -> decoder -> window
-sound  -> WASAPI loopback          -> Opus             -> iroh (QUIC) -> speakers
+sound  -> WASAPI -> mixer          -> Opus             -> iroh (QUIC) -> speakers
 ```
 
 - Frames stay in GPU memory from capture to encoding.
 - Video is sent in groups that start with a keyframe. If the network cannot keep up, the rest of the group is dropped and a fresh one begins, so the delay does not build up.
+- Several sounds are added up by the time they were captured: Windows delivers the sound of a program about 30 ms later than a microphone.
 - Sound goes in separate 5 ms packets. A lost packet is concealed instead of being sent again.
 - The viewer reports how long frames were on their way, and the streamer adjusts the bitrate.
 

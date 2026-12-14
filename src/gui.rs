@@ -11,12 +11,14 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::lang::{self, LANG_ENV, Lang, t, tr};
 use crate::protocol::Link;
+use crate::sound::{self, Named, SoundSource};
 use crate::{LINK_ENV, link_prefix};
 
 pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, if cfg!(windows) { 450.0 } else { 230.0 }]),
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
+            .with_inner_size([520.0, if cfg!(windows) { 530.0 } else { 230.0 }]),
         ..Default::default()
     };
     eframe::run_native("FrameBeam", options, Box::new(|_| Ok(Box::new(Launcher::new())))).map_err(
@@ -34,7 +36,10 @@ struct Launcher {
     refresh: u32,
     fps: u32,
     bitrate: u32,
-    audio: bool,
+    /// What to send. Several sounds are mixed into one.
+    sounds: Vec<Named>,
+    /// Programs and devices found when the list was opened.
+    found_sounds: Vec<Named>,
     link: String,
     /// Linux only: decode without the GPU.
     software: bool,
@@ -52,7 +57,8 @@ impl Launcher {
             refresh,
             fps: refresh,
             bitrate: 30,
-            audio: true,
+            sounds: vec![computer_sound()],
+            found_sounds: Vec::new(),
             link: String::new(),
             software: false,
             error: String::new(),
@@ -64,23 +70,27 @@ impl Launcher {
     fn stream_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Share your screen", "Показать свой экран"));
         let Some(task) = &self.streamer else {
+            let had_window = self.window.is_some();
             let whole_screen = tr("Whole screen", "Весь экран");
             let selected = self.window.as_ref().map_or(whole_screen, |(_, label)| label);
-            let list = egui::ComboBox::from_id_salt("source")
+            egui::ComboBox::from_id_salt("source")
                 .width(ui.available_width())
                 .height(300.0)
                 .truncate()
                 .selected_text(selected.to_owned())
                 .show_ui(ui, |ui| {
+                    // Windows may have been opened or closed since the last time.
+                    if just_opened(ui) {
+                        self.windows = crate::app::windows();
+                    }
                     ui.selectable_value(&mut self.window, None, whole_screen);
                     for window in &self.windows {
                         let label = &window.1;
                         ui.selectable_value(&mut self.window, Some(window.clone()), label);
                     }
                 });
-            // Windows may have been opened or closed, so the list is refreshed every time it opens.
-            if list.response.clicked() {
-                self.windows = crate::app::windows();
+            if had_window != self.window.is_some() {
+                self.follow_window();
             }
             ui.horizontal(|ui| {
                 ui.label("FPS:");
@@ -98,11 +108,7 @@ impl Launcher {
                     "Мбит/с, максимум (снизится сам)",
                 )),
             );
-            let sound = match self.window {
-                Some(_) => tr("Send the sound of this window", "Передавать звук этого окна"),
-                None => tr("Send all computer sounds", "Передавать все звуки компьютера"),
-            };
-            ui.checkbox(&mut self.audio, sound);
+            self.sound_list(ui);
             let warning = tr(
                 "Anyone with the link can see the picture.",
                 "Картинку увидит каждый, у кого есть ссылка.",
@@ -111,8 +117,11 @@ impl Launcher {
             if ui.button(tr("Start streaming", "Стримить")).clicked() {
                 let launcher = std::process::id().to_string();
                 let mut command = vec!["stream".into(), "--launcher".into(), launcher];
-                if !self.audio {
+                if self.sounds.is_empty() {
                     command.push("--no-audio".into());
+                }
+                for (source, _) in &self.sounds {
+                    command.extend(["--sound".into(), source.to_string()]);
                 }
                 command.extend(["--bitrate".into(), self.bitrate.to_string()]);
                 if let Some((id, _)) = &self.window {
@@ -144,11 +153,71 @@ impl Launcher {
                 });
             }
         }
+        ui.label(self.chosen_sounds());
         ui.label(&output.status);
         ui.label(RichText::new(&output.event).weak());
         if ui.button(tr("Stop streaming", "Остановить стрим")).clicked() {
             self.streamer = None;
         }
+    }
+
+    /// The whole screen goes with all sounds, and a window goes with its own.
+    /// If something else was chosen, it stays.
+    fn follow_window(&mut self) {
+        let (old, new) = match self.window {
+            Some(_) => (SoundSource::All, window_sound()),
+            None => (SoundSource::Window, computer_sound()),
+        };
+        if self.sounds.iter().any(|(source, _)| *source == old) {
+            self.sounds.retain(|(source, _)| *source != old);
+            sound::toggle(&mut self.sounds, &new);
+        }
+    }
+
+    fn chosen_sounds(&self) -> String {
+        if self.sounds.is_empty() {
+            return tr("No sound", "Без звука").to_owned();
+        }
+        let labels: Vec<_> = self.sounds.iter().map(label).collect();
+        t!("Sound: {}", "Звук: {}", labels.join(" + "))
+    }
+
+    /// A list where several sounds can be ticked at once.
+    fn sound_list(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("sound")
+            .width(ui.available_width())
+            .height(340.0)
+            .truncate()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .selected_text(self.chosen_sounds())
+            .show_ui(ui, |ui| {
+                if just_opened(ui) {
+                    self.found_sounds = crate::app::sounds();
+                    // A device may have been unplugged, but it must still be possible to untick it.
+                    for sound in &self.sounds {
+                        let main = matches!(sound.0, SoundSource::All | SoundSource::Window);
+                        if !main && !self.found_sounds.iter().any(|(source, _)| *source == sound.0)
+                        {
+                            self.found_sounds.push(sound.clone());
+                        }
+                    }
+                    self.found_sounds.sort_by_key(|(source, _)| section(source).0);
+                }
+                if self.window.is_some() {
+                    sound_checkbox(ui, &mut self.sounds, &window_sound());
+                }
+                sound_checkbox(ui, &mut self.sounds, &computer_sound());
+                let mut previous = "";
+                for sound in &self.found_sounds {
+                    let (_, title) = section(&sound.0);
+                    if title != previous {
+                        previous = title;
+                        ui.separator();
+                        ui.label(RichText::new(title).weak());
+                    }
+                    sound_checkbox(ui, &mut self.sounds, sound);
+                }
+            });
     }
 
     fn view_panel(&mut self, ui: &mut egui::Ui) {
@@ -216,6 +285,48 @@ impl eframe::App for Launcher {
         });
         // Wake up from time to time to notice that the started program has exited.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+fn computer_sound() -> Named {
+    (SoundSource::All, String::new())
+}
+
+fn window_sound() -> Named {
+    (SoundSource::Window, String::new())
+}
+
+/// The first two are not names of anything, so they are translated on the fly.
+fn label(sound: &Named) -> &str {
+    match sound.0 {
+        SoundSource::All => tr("all computer sounds", "все звуки компьютера"),
+        SoundSource::Window => tr("this window", "это окно"),
+        _ => &sound.1,
+    }
+}
+
+/// Inside a drop-down list: true only in the first frame, when the list measures itself.
+/// Items must be loaded right then, those added later would not fit.
+fn just_opened(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass()
+}
+
+/// Place in the list and the title of that part of it.
+fn section(source: &SoundSource) -> (u8, &'static str) {
+    match source {
+        SoundSource::All | SoundSource::Window => (0, ""),
+        SoundSource::Mic(_) => (1, tr("Microphones", "Микрофоны")),
+        SoundSource::App(_) => (2, tr("Programs with sound", "Программы со звуком")),
+        SoundSource::Output(_) => {
+            (3, tr("All that plays on a device", "Всё, что играет на устройстве"))
+        }
+    }
+}
+
+fn sound_checkbox(ui: &mut egui::Ui, selected: &mut Vec<Named>, sound: &Named) {
+    let mut ticked = selected.iter().any(|(source, _)| *source == sound.0);
+    if ui.checkbox(&mut ticked, label(sound)).clicked() {
+        sound::toggle(selected, sound);
     }
 }
 
