@@ -17,6 +17,7 @@ use crate::mixer::Mixer;
 use crate::protocol::now;
 use crate::sound::{Named, SoundSource};
 use crate::spawn;
+use crate::volume::{Gain, Volume};
 
 /// Windows delivers the sound of a program late. Measured against capturing
 /// the whole system: 32 ms. We account for it so that the picture matches the sound exactly.
@@ -44,6 +45,7 @@ enum Target {
 pub struct Input {
     target: Target,
     pub label: String,
+    gain: Gain,
 }
 
 impl Input {
@@ -173,9 +175,13 @@ pub fn list() -> Result<Vec<Named>> {
 
 /// Finds the chosen sources on this computer. `window` is the process of the streamed window,
 /// `launcher` is our own process that must not be heard.
-pub fn find(wanted: &[SoundSource], window: Option<u32>, launcher: u32) -> Result<Vec<Input>> {
-    for (i, source) in wanted.iter().enumerate() {
-        if let Some(other) = wanted[..i].iter().find(|other| other.overlaps(source)) {
+pub fn find(
+    wanted: &[(SoundSource, Volume)],
+    window: Option<u32>,
+    launcher: u32,
+) -> Result<Vec<Input>> {
+    for (i, (source, _)) in wanted.iter().enumerate() {
+        if let Some((other, _)) = wanted[..i].iter().find(|(other, _)| other.overlaps(source)) {
             bail!(t!(
                 "{other} and {source} contain the same sound, leave one of them",
                 "{other} и {source} содержат один и тот же звук, оставь что-то одно"
@@ -184,33 +190,38 @@ pub fn find(wanted: &[SoundSource], window: Option<u32>, launcher: u32) -> Resul
     }
     let processes = Processes::list()?;
     let mut inputs: Vec<Input> = Vec::new();
-    for source in wanted {
+    for (source, volume) in wanted {
+        // One name may mean several programs, then they share the volume.
+        let mut add = |target, label: &str| {
+            let gain = Gain::new(volume.clone());
+            inputs.push(Input { target, label: label.to_owned(), gain });
+        };
         match source {
-            SoundSource::All => inputs.push(Input {
-                target: Target::AllExcept(launcher),
-                label: tr("all computer sounds", "все звуки компьютера").to_owned(),
-            }),
+            SoundSource::All => {
+                add(Target::AllExcept(launcher), tr("all computer sounds", "все звуки компьютера"))
+            }
             SoundSource::Window => {
                 let id = window
                     .with_context(|| t!("no window is being streamed", "стрим идёт не из окна"))?;
-                inputs.push(program(&processes, id)?);
+                let (target, label) = program(&processes, id)?;
+                add(target, &label);
             }
             SoundSource::App(name) => {
                 for id in find_programs(&processes, name)? {
-                    inputs.push(program(&processes, id)?);
+                    let (target, label) = program(&processes, id)?;
+                    add(target, &label);
                 }
             }
             SoundSource::Output(name) => {
                 let (id, label) = find_device(Direction::Render, name)?;
-                inputs.push(Input { target: Target::Output(id), label });
+                add(Target::Output(id), &label);
             }
-            SoundSource::Mic(name) if name.is_empty() => inputs.push(Input {
-                target: Target::Mic(String::new()),
-                label: tr("microphone", "микрофон").to_owned(),
-            }),
+            SoundSource::Mic(name) if name.is_empty() => {
+                add(Target::Mic(String::new()), tr("microphone", "микрофон"));
+            }
             SoundSource::Mic(name) => {
                 let (id, label) = find_device(Direction::Capture, name)?;
-                inputs.push(Input { target: Target::Mic(id), label });
+                add(Target::Mic(id), &label);
             }
         }
     }
@@ -231,12 +242,11 @@ pub fn find(wanted: &[SoundSource], window: Option<u32>, launcher: u32) -> Resul
     Ok(inputs)
 }
 
-fn program(processes: &Processes, id: u32) -> Result<Input> {
+fn program(processes: &Processes, id: u32) -> Result<(Target, String)> {
     let exe = processes.exe(id).with_context(|| {
         t!("the program with the chosen sound was closed", "программу с выбранным звуком закрыли")
     })?;
-    let target = Target::Program { id, exe: exe.to_owned() };
-    Ok(Input { target, label: program_label(exe) })
+    Ok((Target::Program { id, exe: exe.to_owned() }, program_label(exe)))
 }
 
 /// Looks among the programs with sound first, then among all.
@@ -479,6 +489,7 @@ impl Input {
                 }));
                 // Later sound is still in the queue, so this one is older by that much.
                 let later = bytes.len() / size_of::<f32>() / CHANNELS;
+                self.gain.apply(&mut samples);
                 deliver(&samples, captured - (later * 10_000_000 / RATE) as i64)?;
             }
         }

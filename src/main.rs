@@ -4,6 +4,7 @@
 //!   source.rs (capture) -> encoder.rs or cpu_encoder.rs -> net.rs (iroh) -> viewer.rs (window)
 //! The path of sound:
 //!   sound_capture.rs (capture) -> mixer.rs (if there are several) -> audio.rs (Opus) -> net.rs (iroh) -> audio.rs (speakers)
+//! What is drawn over the video (volume, chat) is in overlay.rs.
 //! Without arguments the window with buttons opens (gui).
 
 // Without this line a black console would hang next to the window on Windows.
@@ -12,16 +13,19 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod audio;
+mod chat;
 mod control;
 mod gui;
 mod lang;
 mod mixer;
 mod net;
+mod overlay;
 mod protocol;
 mod settings;
 mod sound;
 mod stats;
 mod sync;
+mod volume;
 
 // `cfg` selects code at build time: on Linux these modules simply do not exist.
 #[cfg(windows)]
@@ -33,6 +37,8 @@ mod cpu_encoder;
 mod d3d;
 #[cfg(windows)]
 mod encoder;
+#[cfg(windows)]
+mod painter;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
@@ -57,7 +63,7 @@ use clap::{Parser, Subcommand};
 use lang::{t, tr};
 use protocol::Link;
 #[cfg(windows)]
-use sound::SoundSource;
+use sound::Sound;
 
 /// The line with the link starts with this. The window with buttons finds the link by it.
 fn link_prefix() -> &'static str {
@@ -122,11 +128,11 @@ struct StreamArgs {
     #[command(flatten)]
     video: VideoArgs,
     #[arg(help = tr(
-        "What sound to send, can be repeated: all, window, mic, mic:NAME, output:NAME (all that plays on a device), app:NAME. A part of the name is enough. Default: the sound of the window, or all if the whole screen is shared",
-        "Какой звук передавать, можно указать несколько раз: all (весь), window (окна), mic, mic:ИМЯ, output:ИМЯ (всё, что играет на устройстве), app:ИМЯ. Достаточно части имени. По умолчанию звук окна, а для всего экрана весь звук",
+        "What sound to send, can be repeated: all, window, mic, mic:NAME, output:NAME (all that plays on a device), app:NAME. A part of the name is enough. Volume in percent goes after =, up to 200: mic=150. Default: the sound of the window, or all if the whole screen is shared",
+        "Какой звук передавать, можно указать несколько раз: all (весь), window (окна), mic, mic:ИМЯ, output:ИМЯ (всё, что играет на устройстве), app:ИМЯ. Достаточно части имени. После = можно указать громкость в процентах, до 200: mic=150. По умолчанию звук окна, а для всего экрана весь звук",
     ))]
     #[arg(long, value_name = tr("SOURCE", "ИСТОЧНИК"))]
-    sound: Vec<SoundSource>,
+    sound: Vec<Sound>,
     #[arg(help = tr("Do not send sound", "Не передавать звук"))]
     #[arg(long, conflicts_with = "sound")]
     no_audio: bool,

@@ -1,19 +1,26 @@
 //! Viewing on Linux. The video is shown by mpv: it decodes on the GPU by itself
 //! (VAAPI, NVDEC) and works with both Wayland and X11.
 
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
+use serde_json::{Value, json};
 use tokio::time::{interval, sleep};
 
 use crate::audio::Player;
 use crate::lang::t;
 use crate::net::{self, Video};
+use crate::overlay::{self, Action, Event, Key, Overlay, Shape, Shared};
 use crate::protocol::{Codec, Link, VideoInfo};
+use crate::settings;
 use crate::sound::Named;
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
@@ -70,11 +77,12 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool, software: bool) -> Re
         ));
     }
     let stats = Arc::new(Stats::default());
-    let mut player = Player::new(stats.clone())?;
+    let (overlay, desk, volume) = Overlay::open(false);
+    let mut player = Player::new(stats.clone(), volume)?;
     let shared = stats.clone();
     let start = move |video: Video| {
         let packets = Pacer::new(video.packets, shared.clone(), video.skip, align);
-        spawn("mpv", move || play(video.info, packets, shared, software));
+        spawn("mpv", move || play(video.info, packets, shared, overlay, software));
     };
     net::run(async {
         let stop = async {
@@ -86,7 +94,7 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool, software: bool) -> Re
         };
         let on_audio = move |data: &[u8], offset| player.receive(data, offset);
         // mpv brings its own decoders for both codecs.
-        net::watch(link, stats.clone(), |_| Ok(()), start, on_audio, stop).await
+        net::watch(link, stats.clone(), |_| Ok(()), start, on_audio, desk, stop).await
     })
 }
 
@@ -101,8 +109,33 @@ async fn print_stats(stats: Arc<Stats>) {
     }
 }
 
-fn play(info: VideoInfo, packets: Pacer, stats: Arc<Stats>, software: bool) -> Result<()> {
-    let mut player = Command::new("mpv")
+/// Scripts are given to mpv as files, so ours is written down next to the settings.
+fn save_script() -> Option<PathBuf> {
+    settings::write("player.lua", include_str!("../assets/linux/player.lua"));
+    settings::path("player.lua").filter(|path| path.exists())
+}
+
+fn play(
+    info: VideoInfo,
+    packets: Pacer,
+    stats: Arc<Stats>,
+    overlay: Shared,
+    software: bool,
+) -> Result<()> {
+    let mut command = Command::new("mpv");
+    // The controls of mpv are made for files: they rewind, and their volume does not work here,
+    // because we play the sound ourselves. So there are our own.
+    if let Some(script) = save_script() {
+        let (ours, theirs) = UnixStream::pair()?;
+        command
+            .args(["--osc=no", "--osd-level=0", "--no-window-dragging"])
+            .arg(format!("--script={}", script.display()))
+            // mpv does not print anything, so its stdout is free to be the channel for commands.
+            .arg("--input-ipc-client=fd://1")
+            .stdout(Stdio::from(OwnedFd::from(theirs)));
+        std::thread::spawn(move || control(ours, &overlay));
+    }
+    let mut player = command
         .args([
             "--no-config",
             "--title=FrameBeam",
@@ -133,6 +166,8 @@ fn play(info: VideoInfo, packets: Pacer, stats: Arc<Stats>, software: bool) -> R
         .stdin(Stdio::piped())
         .spawn()
         .with_context(|| t!("failed to start mpv", "не удалось запустить mpv"))?;
+    // It still holds the other end of the channel.
+    drop(command);
     let mut input = player
         .stdin
         .take()
@@ -158,4 +193,148 @@ fn play(info: VideoInfo, packets: Pacer, stats: Arc<Stats>, software: bool) -> R
         bail!(t!("mpv exited with an error ({status})", "mpv завершился с ошибкой ({status})"));
     }
     Ok(())
+}
+
+/// Connects the controls over the video with the mpv window. Ends when mpv is closed.
+fn control(stream: UnixStream, overlay: &Shared) -> Result<()> {
+    let mut output = stream.try_clone()?;
+    let (sender, messages) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some(message) = parse_message(&line)
+                && sender.send(message).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut size = (0.0, 0.0);
+    let mut drawn = Vec::new();
+    loop {
+        // Messages of the chat come from another thread, so check for them from time to time.
+        let first = match messages.recv_timeout(Duration::from_millis(50)) {
+            Ok(message) => Some(message),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // The mouse moves faster than we draw, so take everything that has come.
+        for message in first.into_iter().chain(messages.try_iter()) {
+            let Some(event) = to_event(&message) else { continue };
+            if let Event::Resize(new, _) = event {
+                size = new;
+            }
+            let action = overlay.lock().unwrap().event(event, Instant::now());
+            let command = match action {
+                Some(Action::ToggleFullscreen) => json!(["cycle", "fullscreen"]),
+                Some(Action::LeaveFullscreen) => json!(["set", "fullscreen", "no"]),
+                None => continue,
+            };
+            writeln!(output, "{}", json!({ "command": command }))?;
+        }
+        let shapes = overlay.lock().unwrap().scene(Instant::now());
+        if shapes != drawn {
+            let command = json!({
+                "name": "osd-overlay",
+                "id": 1,
+                "format": "ass-events",
+                "data": to_ass(&shapes),
+                "res_x": size.0 as i64,
+                "res_y": size.1 as i64,
+            });
+            writeln!(output, "{}", json!({ "command": command }))?;
+            drawn = shapes;
+        }
+    }
+}
+
+/// Words that player.lua has sent. Everything else that mpv says is not interesting.
+fn parse_message(line: &str) -> Option<Vec<String>> {
+    let line: Value = serde_json::from_str(line).ok()?;
+    if line["event"] != "client-message" {
+        return None;
+    }
+    let mut words = line["args"].as_array()?.iter().filter_map(|word| word.as_str());
+    (words.next()? == "framebeam").then(|| words.map(str::to_owned).collect())
+}
+
+fn to_event(message: &[String]) -> Option<Event> {
+    let number = |index: usize| message.get(index)?.parse::<f32>().ok();
+    Some(match message.first()?.as_str() {
+        "size" => Event::Resize((number(1)?, number(2)?), number(3)?),
+        "mouse" => Event::Mouse((number(1)?, number(2)?)),
+        "left" => Event::MouseLeft,
+        "press" => Event::Press,
+        "release" => Event::Release,
+        "text" => Event::Text(message.get(1)?.clone()),
+        "key" => match message.get(1)?.as_str() {
+            "enter" => Event::Key(Key::Enter),
+            "escape" => Event::Key(Key::Escape),
+            "backspace" => Event::Key(Key::Backspace),
+            "up" => Event::Key(Key::Up),
+            "down" => Event::Key(Key::Down),
+            "wheel_up" => Event::Wheel(1.0),
+            "wheel_down" => Event::Wheel(-1.0),
+            "paste" => Event::Text(overlay::clipboard()),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// mpv draws shapes written in the language of ASS subtitles, one on each line.
+fn to_ass(shapes: &[Shape]) -> String {
+    let style = |[r, g, b, a]: [u8; 4]| {
+        format!("\\bord0\\shad0\\1c&H{b:02X}{g:02X}{r:02X}&\\1a&H{:02X}&", 255 - a)
+    };
+    let lines = shapes.iter().map(|shape| match shape {
+        Shape::Area { points, color } => {
+            // `p4` means that coordinates are in eighths of a pixel.
+            let mut path = String::new();
+            for (index, (x, y)) in points.iter().enumerate() {
+                let command = ["m ", "l ", ""][index.min(2)];
+                path += &format!("{command}{:.0} {:.0} ", x * 8.0, y * 8.0);
+            }
+            format!("{{\\an7\\pos(0,0){}\\p4}}{path}{{\\p0}}", style(*color))
+        }
+        Shape::Text { at, size, color, text } => {
+            // Braces and backslashes are commands in ASS. The height of a line is meant
+            // by the size there, and it is larger than the letters.
+            let text = text.replace('\\', "\\\u{FEFF}").replace('{', "\\{");
+            format!(
+                "{{\\an4\\pos({:.1},{:.1})\\fnsans-serif\\b0\\q2\\fs{:.1}{}}}{text}",
+                at.0,
+                at.1,
+                size * 1.2,
+                style(*color),
+            )
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn understands_the_script() {
+        let line = r#"{"event":"client-message","args":["framebeam","text","\u044f\""]}"#;
+        let message = parse_message(line).unwrap();
+        assert_eq!(message, ["text", "я\""]);
+        assert!(matches!(to_event(&message), Some(Event::Text(text)) if text == "я\""));
+        assert!(parse_message(r#"{"event":"client-message","args":["other","text"]}"#).is_none());
+        assert!(parse_message(r#"{"data":null,"error":"success","request_id":0}"#).is_none());
+        assert!(parse_message("garbage").is_none());
+        assert!(to_event(&["mouse".into(), "5".into()]).is_none());
+    }
+
+    #[test]
+    fn chat_text_is_not_a_command() {
+        let text = r"{\fs500}hi".to_owned();
+        let shape = Shape::Text { at: (1.0, 2.0), size: 10.0, color: [1, 2, 3, 255], text };
+        let line = to_ass(&[shape]);
+        assert!(line.ends_with("}\\{\\\u{FEFF}fs500}hi"), "{line}");
+        assert!(line.contains("\\1c&H030201&\\1a&H00&"), "{line}");
+    }
 }

@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
@@ -19,10 +21,13 @@ use crate::protocol::{Codec, Packet, VideoInfo};
 use crate::stats::Stats;
 use crate::window::{Target, WindowSize};
 
+/// How often to check whether the window has changed its size under a still picture.
+const REFRESH: Duration = Duration::from_millis(15);
+
 pub fn view_loop(
     target: Target,
     info: VideoInfo,
-    packets: impl Iterator<Item = Packet>,
+    packets: Receiver<Packet>,
     stats: Arc<Stats>,
 ) -> Result<()> {
     // Its own device, separate from the streamer: normally this is another PC.
@@ -30,15 +35,20 @@ pub fn view_loop(
     let decoder = Decoder::new(&device, info)?;
     let mut screen = Screen::new(&device, target, info)?;
 
-    for packet in packets {
-        decoder.decode(&packet, |texture, layer| {
-            if screen.show(texture, layer)? {
-                stats.frame_shown(&packet);
-            }
-            Ok(())
-        })?;
+    loop {
+        match packets.recv_timeout(REFRESH) {
+            Ok(packet) => decoder.decode(&packet, |texture, layer| {
+                screen.frame = Some((texture.clone(), layer));
+                if screen.show()? {
+                    stats.frame_shown(&packet);
+                }
+                Ok(())
+            })?,
+            // Windows captures only changes, so a still picture may bring no frames for a long time.
+            Err(RecvTimeoutError::Timeout) => screen.refresh()?,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
     }
-    Ok(())
 }
 
 /// Windows always has a decoder for H.264. For H.265 it comes as a separate extension.
@@ -169,6 +179,10 @@ struct Screen {
     present: DXGI_PRESENT,
     converter: Converter,
     gpu_done: ID3D11Query,
+    /// The last frame, for redrawing it: the texture of the decoder and the layer in it.
+    /// The decoder will not write over it until it gets the next packet. A copy of every frame
+    /// would be safer, but on an idle GPU it takes so long that the picture falls behind.
+    frame: Option<(ID3D11Texture2D, u32)>,
     video: (u32, u32),
     size: (u32, u32),
     wanted: Arc<WindowSize>,
@@ -215,6 +229,7 @@ impl Screen {
             device.CreateQuery(&query, Some(&mut gpu_done))?;
 
             Ok(Self {
+                frame: None,
                 device: device.clone(),
                 context: device.GetImmediateContext()?,
                 swap_chain,
@@ -231,8 +246,17 @@ impl Screen {
         }
     }
 
-    /// Returns false if there is nowhere to show (the window is minimized).
-    fn show(&mut self, texture: &ID3D11Texture2D, layer: u32) -> Result<bool> {
+    /// Redraws the last frame if the window has changed its size.
+    fn refresh(&mut self) -> Result<()> {
+        if self.wanted.get() != self.size {
+            self.show()?;
+        }
+        Ok(())
+    }
+
+    /// Returns false if there is nothing to show or nowhere (the window is minimized).
+    fn show(&mut self) -> Result<bool> {
+        let Some((frame, layer)) = self.frame.clone() else { return Ok(false) };
         let wanted = self.wanted.get();
         if wanted.0 == 0 || wanted.1 == 0 {
             return Ok(false);
@@ -252,9 +276,8 @@ impl Screen {
             }
             let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
             // The decoder texture is slightly larger than the video (1088 rows, not 1080), take our part.
-            let from = d3d::rect(self.video);
-            self.converter
-                .blit((texture, layer, from), (&back, d3d::fit(self.video, self.size)))?;
+            let (from, to) = (d3d::rect(self.video), d3d::fit(self.video, self.size));
+            self.converter.blit((&frame, layer, from), (&back, to))?;
 
             // The GPU runs commands asynchronously. We wait for it, otherwise the measurement
             // would show when the commands were sent, not when the frame was ready.

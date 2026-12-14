@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 
 use crate::audio::{CHANNELS, FRAME, RATE};
+use crate::volume::squeeze;
 
 /// Samples per channel in one mixed piece.
 const STEP: i64 = (FRAME / CHANNELS) as i64;
@@ -16,8 +17,6 @@ const MAX_DELAY: i64 = ms(80);
 const JUMP: i64 = ms(30);
 /// A smaller difference is normal: the sound arrives in chunks.
 const TOLERANCE: f64 = ms(3) as f64;
-/// Louder than this is gently squeezed, so that a sum of loud sounds does not crackle.
-const KNEE: f32 = 0.8;
 
 const fn ms(value: i64) -> i64 {
     RATE as i64 / 1000 * value
@@ -124,19 +123,11 @@ impl Mixer {
             }
             input.flowing &= ready == FRAME;
         }
+        // A sum of loud sounds must not crackle.
         mix.iter_mut().for_each(|sample| *sample = squeeze(*sample));
         self.next = Some(next + STEP);
         Some((mix, time(next + STEP)))
     }
-}
-
-/// Leaves quiet sound as is and never goes above 1.
-fn squeeze(sample: f32) -> f32 {
-    let extra = sample.abs() - KNEE;
-    if extra <= 0.0 {
-        return sample;
-    }
-    (KNEE + (1.0 - KNEE) * (extra / (1.0 - KNEE)).tanh()).copysign(sample)
 }
 
 #[cfg(test)]
@@ -248,13 +239,5 @@ mod tests {
         }
         assert!(result.len() < RATE * 2);
         assert_eq!(result.last(), Some(&0.25));
-    }
-
-    #[test]
-    fn loud_sum_stays_within_limits() {
-        assert_eq!(squeeze(0.5), 0.5);
-        assert_eq!(squeeze(-0.8), -0.8);
-        assert!(squeeze(2.0) <= 1.0 && squeeze(-2.0) >= -1.0);
-        assert!(squeeze(0.9) > squeeze(0.85));
     }
 }

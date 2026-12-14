@@ -1,12 +1,14 @@
 [package]
 name = "framebeam"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "P2P screen streamer with a high frame rate. Stream from Windows, watch on Windows and Linux"
 
 [dependencies]
 anyhow = "1"
+# Pasting into the chat of the player. The window with buttons uses the same library.
+arboard = { version = "3.6", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 cpal = "0.18"
 getrandom = "0.4"
@@ -26,6 +28,7 @@ features = ["accesskit", "default_fonts", "glow", "clipboard", "x11", "wayland"]
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
 windows-capture = "2.0.1"
+windows-numerics = "0.3"
 winit = "0.30"
 
 # The version must match the one inside windows-capture, otherwise
@@ -34,8 +37,12 @@ winit = "0.30"
 version = "0.62.2"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -51,6 +58,10 @@ features = [
     "Win32_System_Variant",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Commands and answers of mpv.
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = "1"
 
 # Puts the icon into the exe, see build.rs.
 [target.'cfg(windows)'.build-dependencies]

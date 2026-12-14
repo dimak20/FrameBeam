@@ -2,8 +2,12 @@
 
 use std::path::PathBuf;
 
+pub fn path(name: &str) -> Option<PathBuf> {
+    Some(folder()?.join(name))
+}
+
 pub fn read(name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(folder()?.join(name)).ok()?;
+    let text = std::fs::read_to_string(path(name)?).ok()?;
     Some(text.trim().to_owned())
 }
 

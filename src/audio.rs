@@ -16,6 +16,7 @@ use opus::{Application, Bitrate, Channels};
 use crate::lang::t;
 use crate::protocol::now;
 use crate::stats::Stats;
+use crate::volume::{Gain, Volume};
 
 pub const RATE: usize = 48_000;
 pub const CHANNELS: usize = 2;
@@ -205,19 +206,22 @@ pub struct Player {
     expected: Option<u32>,
     jitter: Arc<Mutex<Jitter>>,
     stats: Arc<Stats>,
+    volume: Volume,
 }
 
 impl Player {
-    pub fn new(stats: Arc<Stats>) -> Result<Self> {
+    pub fn new(stats: Arc<Stats>, volume: Volume) -> Result<Self> {
         let opus = opus::Decoder::new(RATE as u32, Channels::Stereo)?;
-        Ok(Self { opus, expected: None, jitter: Arc::new(Mutex::new(Jitter::new())), stats })
+        let jitter = Arc::new(Mutex::new(Jitter::new()));
+        Ok(Self { opus, expected: None, jitter, stats, volume })
     }
 
     /// `clock_offset` is how far the streamer's clock is ahead of ours.
     pub fn receive(&mut self, data: &[u8], clock_offset: i64) {
         if self.expected.is_none() {
             let (jitter, stats) = (self.jitter.clone(), self.stats.clone());
-            std::thread::spawn(move || play_loop(&jitter, &stats));
+            let volume = self.volume.clone();
+            std::thread::spawn(move || play_loop(&jitter, &stats, &volume));
         }
         let Some(captured) = data.get(4..HEADER).and_then(|raw| raw.try_into().ok()) else {
             return;
@@ -266,10 +270,10 @@ impl Player {
 }
 
 /// Keeps the sound card open. Reopens it if the headphones were unplugged.
-fn play_loop(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>) {
+fn play_loop(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>, volume: &Volume) {
     let mut reported = false;
     loop {
-        if let Err(error) = play(jitter, stats)
+        if let Err(error) = play(jitter, stats, volume)
             && !reported
         {
             println!(
@@ -282,7 +286,7 @@ fn play_loop(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>) {
     }
 }
 
-fn play(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>) -> Result<()> {
+fn play(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>, volume: &Volume) -> Result<()> {
     let device = cpal::default_host()
         .default_output_device()
         .with_context(|| t!("no audio output device", "нет устройства для вывода звука"))?;
@@ -294,6 +298,7 @@ fn play(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>) -> Result<()> {
     };
     let (failed, failure) = channel();
     let (jitter, stats) = (jitter.clone(), stats.clone());
+    let mut gain = Gain::new(volume.clone());
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -302,6 +307,9 @@ fn play(jitter: &Arc<Mutex<Jitter>>, stats: &Arc<Stats>) -> Result<()> {
             let mut jitter = jitter.lock().unwrap();
             jitter.pull(output, now() + queued);
             stats.set_audio_delay(jitter.delay as i64);
+            drop(jitter);
+            // Here and not on arrival: the reserve would make the slider react late.
+            gain.apply(output);
         },
         move |error: cpal::Error| {
             // These three are mere notifications, the sound keeps playing.
@@ -337,7 +345,7 @@ mod tests {
     }
 
     fn player() -> Player {
-        Player::new(Arc::default()).unwrap()
+        Player::new(Arc::default(), Volume::new(100)).unwrap()
     }
 
     #[test]

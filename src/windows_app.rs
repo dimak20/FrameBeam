@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use eframe::egui;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
@@ -19,18 +19,21 @@ use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
 
 use crate::audio::Player;
+use crate::chat;
 use crate::encoder::{self, Job};
 use crate::lang::{t, tr};
 use crate::net::{self, Broadcast, Video};
+use crate::overlay::Overlay;
 pub use crate::preview::Preview;
 use crate::protocol::{Codec, Link, VideoInfo};
-use crate::sound::{Named, SoundSource};
+use crate::sound::{Named, Sound, SoundSource};
 use crate::sound_capture;
 use crate::source::{self, Source};
 use crate::stats::{Reporter, Side, Stats};
 use crate::sync::Pacer;
+use crate::volume::Volume;
 use crate::window::{self, Options};
-use crate::{Encoder, StreamArgs, VideoArgs, cpu_encoder, link_prefix, spawn, viewer};
+use crate::{Encoder, StreamArgs, VideoArgs, cpu_encoder, link_prefix, painter, spawn, viewer};
 
 /// The program is built without a console so that no black window flashes on a double click.
 /// But if it was started from a terminal, attach to it so that the text is visible.
@@ -234,8 +237,11 @@ pub fn stream(args: StreamArgs) -> Result<()> {
     };
     let mut wanted = args.sound;
     if wanted.is_empty() && !args.no_audio {
-        wanted.push(if window.is_some() { SoundSource::Window } else { SoundSource::All });
+        let source = if window.is_some() { SoundSource::Window } else { SoundSource::All };
+        wanted.push(Sound { source, volume: 100 });
     }
+    let wanted: Vec<_> =
+        wanted.into_iter().map(|sound| (sound.source, Volume::new(sound.volume))).collect();
     // The window with buttons may have started a viewer too, so we exclude all of it.
     let launcher = args.launcher.unwrap_or(std::process::id());
     init_thread();
@@ -262,6 +268,7 @@ pub fn stream(args: StreamArgs) -> Result<()> {
         stats: stats.clone(),
     };
     let audio = broadcast.clone();
+    let speaker = broadcast.clone();
     let (ended, source_ended) = oneshot::channel();
     let on_link = |link: &Link| {
         if sounds.iter().any(|sound| sound.would_echo()) {
@@ -302,7 +309,7 @@ pub fn stream(args: StreamArgs) -> Result<()> {
                 _ = source_ended => {}
                 _ = tokio::signal::ctrl_c() => {}
                 // Only the window with buttons passes the process number.
-                _ = stdin_closed(), if args.launcher.is_some() => {}
+                _ = obey(&wanted, &speaker), if args.launcher.is_some() => {}
                 _ = tokio::time::sleep(Duration::from_secs(args.seconds.unwrap_or(0))), if args.seconds.is_some() => {}
             }
         };
@@ -321,12 +328,27 @@ async fn print_stats(stats: Arc<Stats>) {
     }
 }
 
-/// The window with buttons keeps our stdin open. If it closed or crashed,
-/// the read ends and the stream stops: the screen does not stay shared in the background.
-async fn stdin_closed() {
-    let mut buffer = [0; 64];
-    let mut stdin = tokio::io::stdin();
-    while matches!(stdin.read(&mut buffer).await, Ok(n) if n > 0) {}
+/// Follows the commands of the window with buttons, one on each line of our stdin:
+/// `volume 0 50` for the first sound and `say hello` for the chat.
+/// If that window closed or crashed, the lines end and the stream stops:
+/// the screen does not stay shared in the background.
+async fn obey(sounds: &[(SoundSource, Volume)], broadcast: &Broadcast) {
+    let name = chat::streamer_name();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        match line.split_once(' ') {
+            Some(("say", text)) => broadcast.say(&name, text),
+            Some(("volume", rest)) => {
+                if let Some((index, percent)) = rest.split_once(' ')
+                    && let (Ok(index), Ok(percent)) = (index.parse::<usize>(), percent.parse())
+                    && let Some((_, volume)) = sounds.get(index)
+                {
+                    volume.set(percent);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Shows someone else's screen.
@@ -346,15 +368,41 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool) -> Result<()> {
     let (stop, stopped) = oneshot::channel();
     let mut network = None;
 
-    let options = Options { side: Side::Viewer, hidden_from_capture: false, seconds };
+    let (overlay, desk, volume) = Overlay::open(muted);
+    let options = Options {
+        side: Side::Viewer,
+        hidden_from_capture: false,
+        seconds,
+        overlay: Some(overlay.clone()),
+    };
     window::run(options, stats.clone(), |target| {
+        let layer = target.clone();
+        std::thread::spawn(move || {
+            // The video is worth watching even without the controls.
+            if let Err(error) = painter::run(&layer, &overlay) {
+                println!(
+                    "{}",
+                    t!("No controls over the video: {error}", "Нет панели поверх видео: {error}")
+                );
+            }
+        });
         network = Some(spawn(tr("network", "сеть"), move || {
-            let mut player = Player::new(stats.clone())?;
+            let mut player = Player::new(stats.clone(), volume)?;
             let shared = stats.clone();
             let start = move |video: Video| {
                 let packets = Pacer::new(video.packets, shared.clone(), video.skip, align);
+                // Frames wait for their time in a separate thread. Without a reserve here:
+                // the queue must stay where late frames can still be dropped.
+                let (sender, receiver) = sync_channel(0);
+                std::thread::spawn(move || {
+                    for packet in packets {
+                        if sender.send(packet).is_err() {
+                            break;
+                        }
+                    }
+                });
                 spawn(tr("video", "видео"), move || {
-                    viewer::view_loop(target, video.info, packets, shared)
+                    viewer::view_loop(target, video.info, receiver, shared)
                 });
             };
             let on_audio = move |data: &[u8], offset| {
@@ -363,7 +411,7 @@ pub fn view(link: Link, seconds: Option<u64>, align: bool) -> Result<()> {
                 }
             };
             let can_play = |codec| viewer::find_decoder(codec).map(|_| ());
-            net::run(net::watch(link, stats, can_play, start, on_audio, wait(stopped)))
+            net::run(net::watch(link, stats, can_play, start, on_audio, desk, wait(stopped)))
         }));
     })?;
 
@@ -405,12 +453,11 @@ pub fn test(args: VideoArgs, seconds: Option<u64>) -> Result<()> {
         // Otherwise there would be an endless corridor of mirrors.
         hidden_from_capture: matches!(source, Source::Screen(_)),
         seconds,
+        overlay: None,
     };
     window::run(options, stats.clone(), |target| {
         // `move` hands the variables over to the thread for good: they cannot be used here any more.
-        spawn(tr("video", "видео"), move || {
-            viewer::view_loop(target, info, receiver.into_iter(), stats)
-        });
+        spawn(tr("video", "видео"), move || viewer::view_loop(target, info, receiver, stats));
         spawn(tr("capture", "захват"), move || source.run(job));
     })
 }

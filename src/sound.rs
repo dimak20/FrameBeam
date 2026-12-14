@@ -4,8 +4,10 @@ use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::volume;
+
 /// One source of sound, the way it is written after `--sound`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SoundSource {
     /// Everything the computer plays, except this program.
     All,
@@ -64,6 +66,33 @@ impl FromStr for SoundSource {
     }
 }
 
+/// A source and its volume in percent: `--sound mic=150`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sound {
+    pub source: SoundSource,
+    pub volume: u32,
+}
+
+impl fmt::Display for Sound {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}={}", self.source, self.volume)
+    }
+}
+
+impl FromStr for Sound {
+    type Err = Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Infallible> {
+        // Anything but a suitable number after `=` is a part of the name.
+        let volume = text.rsplit_once('=').and_then(|(source, percent)| {
+            let percent = percent.trim().parse().ok().filter(|percent| *percent <= volume::MAX)?;
+            Some((source, percent))
+        });
+        let (source, volume) = volume.unwrap_or((text, 100));
+        Ok(Self { source: source.parse()?, volume })
+    }
+}
+
 /// A source together with its name for people.
 pub type Named = (SoundSource, String);
 
@@ -95,6 +124,18 @@ mod tests {
         }
         assert_eq!(parse("Mic: Blue Yeti "), SoundSource::Mic("Blue Yeti".into()));
         assert_eq!(parse("discord"), SoundSource::App("discord".into()));
+    }
+
+    #[test]
+    fn volume_survives_the_command_line() {
+        let parse = |text: &str| text.parse::<Sound>().unwrap();
+        let mic = SoundSource::Mic("{0.0.1.00000000}.{ab-12}".into());
+        let quiet = Sound { source: mic, volume: 35 };
+        assert_eq!(parse(&quiet.to_string()), quiet);
+        assert_eq!(parse("mic=150"), Sound { source: SoundSource::Mic("".into()), volume: 150 });
+        assert_eq!(parse("all"), Sound { source: SoundSource::All, volume: 100 });
+        assert_eq!(parse("app:a=b").source, SoundSource::App("a=b".into()));
+        assert_eq!(parse("app:a=900").source, SoundSource::App("a=900".into()));
     }
 
     #[test]

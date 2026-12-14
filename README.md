@@ -9,7 +9,8 @@ Show your screen or a single window to a friend via a link, at the full refresh 
 - **High frame rate.** As many FPS as your monitor refreshes, with no 60 FPS cap.
 - **One file.** The same program streams and watches. Nothing to install on Windows.
 - **Peer-to-peer.** The connection is encrypted and goes directly whenever the network allows it.
-- **Any mix of sounds.** The sound of the window, a microphone, other programs or one output device, alone or together. By default a single window sends only its own sound, so a friend in a voice chat does not hear themselves.
+- **Any mix of sounds.** The sound of the window, a microphone, other programs or one output device, alone or together. By default a single window sends only its own sound, so a friend in a voice chat does not hear themselves. Every sound has its own volume, also while streaming.
+- **Chat.** The viewer writes over the video, and the streamer answers from the program window.
 - **Preview.** You see what you are about to share before the stream starts.
 - **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
 - **Choice of encoder.** H.264 or H.265 on the GPU, so the CPU stays free for the game. Or H.264 on the CPU, if the GPU cannot do it.
@@ -37,7 +38,7 @@ So far it has been tested with an NVIDIA GPU only. AMD and Intel should work thr
 2. Copy the link and send it to a friend.
 3. The friend runs the same program, opens the **Watch** page, pastes the link and presses **Connect**.
 
-The button in the corner of the window changes the theme, the colour and the language.
+The button in the corner of the window changes the theme, the colour, the language and your name in the chat.
 
 Anyone who has the link can watch. Every stream gets a new link, and the old one stops working when the stream ends.
 
@@ -45,6 +46,19 @@ The player's title bar shows the latency and the route:
 
 - `direct`: the PCs talk to each other without a middleman.
 - `via relay`: a direct connection was not possible, so the encrypted traffic goes through a public [iroh](https://www.iroh.computer) relay. Expect a higher ping and a lower bitrate.
+
+### The player
+
+Move the mouse, and a bar with the volume, the chat and the full screen button appears at the bottom.
+
+| | |
+|---|---|
+| Mouse wheel, **↑** and **↓** | volume |
+| **M** | sound on or off |
+| **Enter** | write to the chat |
+| **F** or a double click | full screen, **Esc** leaves it |
+
+All viewers see the chat messages. The streamer reads and answers them on the **Stream** page. Both sides need version 0.6 or later, with an older one the video works but the chat does not.
 
 ### Which codec to choose
 
@@ -66,6 +80,8 @@ framebeam stream --sound all --sound mic
                                       whole screen, all sounds and the microphone
 framebeam stream --window genshin --sound window --sound mic --sound discord
                                       a window with its sound, the microphone and Discord
+framebeam stream --sound all=50 --sound mic=150
+                                      the same with volume, from 0 to 200 percent
 framebeam sounds                      list the sounds
 framebeam stream --encoder h265       another codec: h264, h265 or cpu
 framebeam view <LINK>                 watch

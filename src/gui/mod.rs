@@ -5,15 +5,19 @@ mod preview;
 mod task;
 mod theme;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Align, ComboBox, Layout, PopupCloseBehavior, RichText, Ui};
 
 use crate::Encoder;
+use crate::chat::{self, MAX_NAME, MAX_TEXT};
 use crate::lang::{self, Lang, t, tr};
 use crate::protocol::Link;
-use crate::sound::{self, Named, SoundSource};
+use crate::settings;
+use crate::sound::{self, Named, Sound, SoundSource};
+use crate::volume;
 use preview::PreviewPane;
 use task::Task;
 use theme::{Icon, Look, accent, big_button, bold, card, chip, icon_button, list_style, red};
@@ -64,6 +68,8 @@ struct Launcher {
     encoders: Vec<Encoder>,
     /// What to send. Several sounds are mixed into one.
     sounds: Vec<Named>,
+    /// In percent. Those that are not here play as they are.
+    volumes: HashMap<SoundSource, u32>,
     /// Programs and devices found when the list was opened.
     found_sounds: Vec<Named>,
     link: String,
@@ -71,6 +77,12 @@ struct Launcher {
     /// Linux only: decode without the GPU.
     software: bool,
     error: String,
+    /// The name in the chat.
+    name: String,
+    /// The chat message being written.
+    draft: String,
+    /// How many messages the user has already been told about.
+    seen_messages: usize,
     streamer: Option<Task>,
     viewer: Option<Task>,
 }
@@ -91,11 +103,15 @@ impl Launcher {
             encoder: Encoder::H264,
             encoders: crate::app::encoders(),
             sounds: vec![computer_sound()],
+            volumes: HashMap::new(),
             found_sounds: Vec::new(),
             link: String::new(),
             copied: None,
             software: false,
             error: String::new(),
+            name: chat::own_name(),
+            draft: String::new(),
+            seen_messages: 0,
             streamer: None,
             viewer: None,
         }
@@ -127,9 +143,22 @@ impl Launcher {
                         self.look.menu(ui);
                         ui.label(RichText::new(tr("Language", "Язык")).weak());
                         language_switch(ui);
+                        self.name_field(ui);
                     });
             });
         });
+    }
+
+    /// A running stream or player keeps the old name.
+    fn name_field(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(tr("Name in the chat", "Имя в чате")).weak());
+        let field = egui::TextEdit::singleline(&mut self.name)
+            .char_limit(MAX_NAME)
+            .hint_text(tr("Not set", "Не указано"))
+            .margin(egui::Margin::symmetric(10, 6));
+        if ui.add(field).changed() {
+            settings::write("name", &chat::clean_name(&self.name));
+        }
     }
 
     fn stream_page(&mut self, ui: &mut Ui) {
@@ -186,7 +215,8 @@ impl Launcher {
             command.push("--no-audio".into());
         }
         for (source, _) in &self.sounds {
-            command.extend(["--sound".into(), source.to_string()]);
+            let sound = Sound { source: source.clone(), volume: self.volume(source) };
+            command.extend(["--sound".into(), sound.to_string()]);
         }
         command.extend(["--bitrate".into(), self.bitrate.to_string()]);
         command.extend(["--encoder".into(), argument(self.encoder).into()]);
@@ -196,6 +226,8 @@ impl Launcher {
         command.extend(["--fps".into(), self.fps.to_string()]);
         self.error.clear();
         self.copied = None;
+        self.draft.clear();
+        self.seen_messages = 0;
         // Two captures at once would only slow the stream down.
         self.preview.stop();
         match Task::start(&command, None, ctx) {
@@ -235,8 +267,7 @@ impl Launcher {
             row(ui, tr("Picture", "Картинка"), |ui| {
                 ui.add(egui::Label::new(shown).truncate())
             });
-            let sounds = self.chosen_sounds();
-            row(ui, tr("Sound", "Звук"), |ui| ui.add(egui::Label::new(sounds).truncate()));
+            self.live_sounds(ui);
             if !output.status.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -247,10 +278,89 @@ impl Launcher {
                 ui.label(RichText::new(&output.event).small().weak());
             }
         });
+        self.chat(ui, &output.chat);
         if big_button(ui, tr("Stop streaming", "Остановить стрим"), red(ui)).clicked()
         {
             self.streamer = None;
         }
+    }
+
+    /// Volume of every sound while the stream is running.
+    fn live_sounds(&mut self, ui: &mut Ui) {
+        if self.sounds.is_empty() {
+            let none = self.chosen_sounds();
+            row(ui, tr("Sound", "Звук"), |ui| ui.label(none));
+        }
+        for (index, sound) in self.sounds.iter().enumerate() {
+            let title = if index == 0 { tr("Sound", "Звук") } else { "" };
+            row(ui, title, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let volume = self.volumes.entry(sound.0.clone()).or_insert(100);
+                    if volume_slider(ui, volume, label(sound))
+                        && let Some(task) = &mut self.streamer
+                    {
+                        // The stream knows the sounds by their order in the command line.
+                        task.command(&format!("volume {index} {volume}"));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(label(sound)).truncate())
+                            .on_hover_text(label(sound))
+                    });
+                });
+            });
+        }
+    }
+
+    fn chat(&mut self, ui: &mut Ui, messages: &[String]) {
+        // Everything under the messages: the field and the button that stops the stream.
+        let height = (ui.available_height() - 160.0).max(60.0);
+        card(ui, |ui| {
+            ui.label(bold(tr("Chat", "Чат")));
+            egui::ScrollArea::vertical()
+                .id_salt("chat")
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if messages.is_empty() {
+                        let empty = tr(
+                            "Viewers write here from the player, with the Enter key.",
+                            "Здесь появятся сообщения. Зритель пишет прямо в плеере, по клавише Enter.",
+                        );
+                        ui.label(RichText::new(empty).weak());
+                    }
+                    for message in messages {
+                        let (name, text) = message.split_once(": ").unwrap_or(("", message));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.label(bold(name));
+                            ui.label(text);
+                        });
+                    }
+                });
+            let field = egui::TextEdit::singleline(&mut self.draft)
+                .char_limit(MAX_TEXT)
+                .hint_text(tr("Message, Enter to send", "Сообщение, Enter – отправить"))
+                .margin(egui::Margin::symmetric(10, 8))
+                .desired_width(f32::INFINITY);
+            let field = ui.add(field);
+            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let text = chat::clean(&std::mem::take(&mut self.draft), MAX_TEXT);
+                if let Some(task) = &mut self.streamer
+                    && !text.is_empty()
+                {
+                    task.command(&format!("say {text}"));
+                }
+                field.request_focus();
+            }
+        });
+    }
+
+    fn volume(&self, source: &SoundSource) -> u32 {
+        self.volumes.get(source).copied().unwrap_or(100)
     }
 
     /// The list of windows and the button that turns the preview on and off.
@@ -324,10 +434,11 @@ impl Launcher {
                     self.find_sounds();
                 }
                 list_style(ui, width);
+                let (sounds, volumes) = (&mut self.sounds, &mut self.volumes);
                 if self.window.is_some() {
-                    sound_checkbox(ui, &mut self.sounds, &window_sound());
+                    sound_checkbox(ui, sounds, volumes, &window_sound());
                 }
-                sound_checkbox(ui, &mut self.sounds, &computer_sound());
+                sound_checkbox(ui, sounds, volumes, &computer_sound());
                 let mut previous = "";
                 for sound in &self.found_sounds {
                     let (_, title) = section(&sound.0);
@@ -336,7 +447,7 @@ impl Launcher {
                         ui.add_space(4.0);
                         ui.label(RichText::new(title).small().weak());
                     }
-                    sound_checkbox(ui, &mut self.sounds, sound);
+                    sound_checkbox(ui, sounds, volumes, sound);
                 }
             });
     }
@@ -411,6 +522,16 @@ impl eframe::App for Launcher {
                 self.error = error;
                 *slot = None;
             }
+        }
+
+        if let Some(task) = &self.streamer {
+            let count = task.output().chat_count;
+            // Blinks in the taskbar if the user is looking at something else.
+            if count > self.seen_messages && !ctx.input(|input| input.focused) {
+                let attention = egui::UserAttentionType::Informational;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+            }
+            self.seen_messages = count;
         }
 
         let minimized = ctx.input(|input| input.viewport().minimized).unwrap_or(false);
@@ -518,11 +639,41 @@ fn section(source: &SoundSource) -> (u8, &'static str) {
     }
 }
 
-fn sound_checkbox(ui: &mut Ui, selected: &mut Vec<Named>, sound: &Named) {
+/// A ticked sound also gets a slider.
+fn sound_checkbox(
+    ui: &mut Ui,
+    selected: &mut Vec<Named>,
+    volumes: &mut HashMap<SoundSource, u32>,
+    sound: &Named,
+) {
     let mut ticked = selected.iter().any(|(source, _)| *source == sound.0);
-    if ui.checkbox(&mut ticked, label(sound)).clicked() {
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let clicked = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        if ticked {
+            volume_slider(ui, volumes.entry(sound.0.clone()).or_insert(100), label(sound));
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.checkbox(&mut ticked, label(sound)).clicked()
+        })
+        .inner
+    });
+    if clicked.inner {
         sound::toggle(selected, sound);
     }
+}
+
+/// Returns true if it was moved. `name` is for screen readers.
+fn volume_slider(ui: &mut Ui, percent: &mut u32, name: &str) -> bool {
+    ui.spacing_mut().slider_width = 110.0;
+    ui.spacing_mut().interact_size = egui::vec2(52.0, 24.0);
+    let slider = egui::Slider::new(percent, 0..=volume::MAX).suffix("%").step_by(5.0);
+    let name = t!("Volume: {name}", "Громкость: {name}");
+    // A double click on the slider brings back the usual volume.
+    let response = ui.add(slider).on_hover_text(name);
+    if response.double_clicked() {
+        *percent = 100;
+    }
+    response.changed() || response.double_clicked()
 }
 
 /// A running stream keeps printing in the old language, a new one takes the selected one.

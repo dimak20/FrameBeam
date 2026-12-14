@@ -1,6 +1,6 @@
 //! A copy of this program that streams or plays, started by the window with buttons.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,13 +9,21 @@ use anyhow::{Context, Result};
 use eframe::egui;
 
 use crate::lang::{self, LANG_ENV, t};
+use crate::net::CHAT_PREFIX;
 use crate::{LINK_ENV, link_prefix};
+
+/// How many chat messages to remember.
+const CHAT_HISTORY: usize = 200;
 
 #[derive(Clone, Default)]
 pub struct Output {
     pub link: Option<String>,
     pub status: String,
     pub event: String,
+    /// Lines like `name: text`.
+    pub chat: Vec<String>,
+    /// How many there have been in total.
+    pub chat_count: usize,
     error: String,
 }
 
@@ -52,7 +60,14 @@ impl Task {
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     let mut output = output.lock().unwrap();
-                    if let Some(link) = line.strip_prefix(prefix) {
+                    // The chat goes first: people may write anything there.
+                    if let Some(message) = line.strip_prefix(CHAT_PREFIX) {
+                        output.chat.push(message.to_owned());
+                        output.chat_count += 1;
+                        if output.chat.len() > CHAT_HISTORY {
+                            output.chat.remove(0);
+                        }
+                    } else if let Some(link) = line.strip_prefix(prefix) {
                         output.link = Some(link.to_owned());
                     } else if line.contains(" | ") {
                         output.status = line;
@@ -76,6 +91,14 @@ impl Task {
 
     pub fn output(&self) -> Output {
         self.output.lock().unwrap().clone()
+    }
+
+    /// Gives a command to a running stream, see `obey` in windows_app.rs.
+    pub fn command(&mut self, line: &str) {
+        // If the stream has just ended, `finished` will tell about it.
+        if let Some(stdin) = self.process.as_mut().and_then(|process| process.stdin.as_mut()) {
+            let _ = writeln!(stdin, "{line}");
+        }
     }
 
     /// If the program has exited, returns the error text (empty if all is well).

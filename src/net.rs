@@ -6,7 +6,7 @@
 //! and starts a new one: the viewer sees a short hitch, but the delay does not pile up.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,9 +17,10 @@ use iroh::endpoint::{
     Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt, WriteError,
     presets,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 
+use crate::chat::{self, Desk, Message, News};
 use crate::control::BitrateControl;
 use crate::lang::{t, tr};
 use crate::protocol::{ALPN, Codec, FrameHeader, Link, Packet, VideoInfo, now};
@@ -32,6 +33,10 @@ const STALL: Duration = Duration::from_millis(250);
 const MAX_LAG: Duration = Duration::from_millis(500);
 /// How many frames may wait to be sent to one viewer.
 const QUEUE: usize = 16;
+/// A viewer cannot write more often than this.
+const CHAT_PAUSE: Duration = Duration::from_millis(300);
+/// The line with a chat message starts with this. The window with buttons finds it by that.
+pub const CHAT_PREFIX: &str = "[chat] ";
 
 // Connection close codes. They tell the viewer the reason.
 const CLOSE_END: u32 = 0;
@@ -72,6 +77,9 @@ pub struct Broadcast {
     /// Orders for the encoder: the current bitrate and whether a keyframe is needed.
     pub bitrate: Arc<AtomicU32>,
     pub keyframe: Arc<AtomicBool>,
+    chat: broadcast::Sender<Message>,
+    /// How many viewers without a name there have been.
+    nameless: AtomicU32,
 }
 
 impl Broadcast {
@@ -82,6 +90,18 @@ impl Broadcast {
             slow_down,
             bitrate: Arc::new(AtomicU32::new(max_bitrate)),
             keyframe: Arc::default(),
+            chat: broadcast::channel(64).0,
+            nameless: AtomicU32::new(0),
+        }
+    }
+
+    /// Shows a chat message to everyone, including the one who wrote it.
+    pub fn say(&self, from: &str, text: &str) {
+        let text = chat::clean(text, chat::MAX_TEXT);
+        if !text.is_empty() {
+            println!("{CHAT_PREFIX}{from}: {text}");
+            // An error only means that nobody is watching.
+            let _ = self.chat.send(Message { from: from.to_owned(), text });
         }
     }
 
@@ -255,6 +275,7 @@ async fn serve(
     let result = tokio::select! {
         result = deliver(&connection, seat.packets, &seat.control, broadcast) => result,
         result = answer_pings(send, receive, &seat.control, broadcast) => result,
+        never = host_chat(&connection, broadcast) => never,
     };
     // The frame queue is already closed, and this viewer no longer affects the bitrate of others.
     broadcast.update_bitrate();
@@ -364,6 +385,77 @@ async fn answer_pings(
     }
 }
 
+/// The chat of one viewer on the streamer side. Never ends: the video does not depend on it.
+async fn host_chat(connection: &Connection, broadcast: &Broadcast) -> Result<()> {
+    let work = async {
+        // Versions without a chat never open this stream.
+        let (mut send, mut receive) = connection.accept_bi().await?;
+        let mut messages = broadcast.chat.subscribe();
+        let mut name = chat::clean_name(&chat::read_text(&mut receive).await?);
+        if name.is_empty() {
+            let number = broadcast.nameless.fetch_add(1, Relaxed) + 1;
+            name = t!("Viewer {number}", "Зритель {number}");
+        }
+        // The first text tells the viewer that the chat works.
+        chat::write_text(&mut send, &name).await?;
+        let listen = async {
+            loop {
+                broadcast.say(&name, &chat::read_text(&mut receive).await?);
+                sleep(CHAT_PAUSE).await;
+            }
+        };
+        let repeat = async {
+            loop {
+                match messages.recv().await {
+                    Ok(message) => {
+                        chat::write_text(&mut send, &message.from).await?;
+                        chat::write_text(&mut send, &message.text).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break anyhow::Ok(()),
+                }
+            }
+        };
+        tokio::select! {
+            result = listen => result,
+            result = repeat => result,
+        }
+    };
+    let _: Result<()> = work.await;
+    pending().await
+}
+
+/// The same on the viewer side.
+async fn join_chat(connection: &Connection, desk: Desk) -> Result<()> {
+    let Desk { name, mut outgoing, on_news } = desk;
+    let work = async {
+        let (mut send, mut receive) = connection.open_bi().await?;
+        chat::write_text(&mut send, &name).await?;
+        // A streamer without a chat will not answer.
+        chat::read_text(&mut receive).await?;
+        on_news(News::Ready);
+        let listen = async {
+            loop {
+                let from = chat::clean_name(&chat::read_text(&mut receive).await?);
+                let text = chat::clean(&chat::read_text(&mut receive).await?, chat::MAX_TEXT);
+                on_news(News::Message(Message { from, text }));
+            }
+        };
+        let speak = async {
+            while let Some(text) = outgoing.recv().await {
+                chat::write_text(&mut send, &text).await?;
+            }
+            pending().await
+        };
+        tokio::select! {
+            result = listen => result,
+            result = speak => result,
+        }
+    };
+    let _: Result<()> = work.await;
+    pending().await
+}
+
 /// Average travel time of frames since the last report.
 #[derive(Default)]
 struct Delays(Mutex<(i64, i64)>);
@@ -400,6 +492,7 @@ pub async fn watch(
     can_play: impl FnOnce(Codec) -> Result<()>,
     start: impl FnOnce(Video),
     on_audio: impl FnMut(&[u8], i64),
+    desk: Desk,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let endpoint =
@@ -407,7 +500,7 @@ pub async fn watch(
             || t!("failed to open a network port", "не удалось открыть сетевой порт"),
         )?;
     let result = tokio::select! {
-        result = receive_stream(&endpoint, link, stats, can_play, start, on_audio) => result,
+        result = receive_stream(&endpoint, link, stats, can_play, start, on_audio, desk) => result,
         _ = stop => Ok(()),
     };
     // Say goodbye so that the streamer learns at once that we have left.
@@ -422,6 +515,7 @@ async fn receive_stream(
     can_play: impl FnOnce(Codec) -> Result<()>,
     start: impl FnOnce(Video),
     mut on_audio: impl FnMut(&[u8], i64),
+    desk: Desk,
 ) -> Result<()> {
     let connection = timeout(Duration::from_secs(20), endpoint.connect(link.addr, ALPN))
         .await
@@ -474,6 +568,7 @@ async fn receive_stream(
 
     tokio::select! {
         result = receive_groups(&connection, &clock, &stats, &delays, &skip, packets) => result,
+        never = join_chat(&connection, desk) => never,
         reason = async {
             loop {
                 match connection.read_datagram().await {
@@ -664,6 +759,20 @@ mod tests {
         Ok(())
     }
 
+    fn desk(name: &str) -> (Desk, mpsc::UnboundedSender<String>, mpsc::UnboundedReceiver<News>) {
+        let (write, outgoing) = mpsc::unbounded_channel();
+        let (tell, news) = mpsc::unbounded_channel();
+        let on_news = Box::new(move |item| {
+            let _ = tell.send(item);
+        });
+        (Desk { name: name.to_owned(), outgoing, on_news }, write, news)
+    }
+
+    /// For tests that are not about the chat.
+    fn silent() -> Desk {
+        desk("").0
+    }
+
     fn packet(seq: u64, key: bool, size: usize) -> Packet {
         let data = vec![seq as u8; size];
         Packet { seq, key, captured: now(), encoded: now(), received: 0, data }
@@ -724,7 +833,7 @@ mod tests {
             };
             let result = timeout(Duration::from_secs(20), async {
                 tokio::select! {
-                    result = receive_stream(&viewer, link, stats, any_codec, start, |_, _| {}) => result,
+                    result = receive_stream(&viewer, link, stats, any_codec, start, |_, _| {}, silent()) => result,
                     result = collect => result,
                 }
             })
@@ -764,7 +873,7 @@ mod tests {
                 Ok(())
             };
             tokio::select! {
-                result = receive_stream(&viewer, link, Arc::default(), any_codec, start, |_, _| {}) => result?,
+                result = receive_stream(&viewer, link, Arc::default(), any_codec, start, |_, _| {}, silent()) => result?,
                 result = send => { let _: Result<()> = result; }
             }
             host.close().await;
@@ -804,7 +913,7 @@ mod tests {
             let start = |opened: Video| video = Some(opened);
             let work = async {
                 tokio::select! {
-                    result = receive_stream(&viewer, link, Arc::default(), any_codec, start, on_audio) => result,
+                    result = receive_stream(&viewer, link, Arc::default(), any_codec, start, on_audio, silent()) => result,
                     result = sender => result,
                     result = collect => result,
                 }
@@ -813,6 +922,58 @@ mod tests {
             drop(video);
             host.close().await;
             Ok(())
+        })
+    }
+
+    #[test]
+    fn everyone_sees_chat_messages() -> Result<()> {
+        async fn next(news: &mut mpsc::UnboundedReceiver<News>) -> Result<String> {
+            Ok(match news.recv().await.context("the chat has ended")? {
+                News::Ready => "ready".into(),
+                News::Message(message) => format!("{}: {}", message.from, message.text),
+            })
+        }
+        run(async {
+            let (host, link, broadcast) = pair().await?;
+            let (first, second) =
+                (Endpoint::bind(presets::Minimal).await?, Endpoint::bind(presets::Minimal).await?);
+            let (anna_desk, anna, mut anna_news) = desk(" Anna:\n");
+            let (guest_desk, guest, mut guest_news) = desk("");
+            // Keep the video receivers, otherwise the viewers would leave.
+            let (mut one, mut two) = (None, None);
+            let start_one = |opened: Video| one = Some(opened);
+            let start_two = |opened: Video| two = Some(opened);
+            let talk = async {
+                ensure!(next(&mut anna_news).await? == "ready");
+                ensure!(next(&mut guest_news).await? == "ready");
+                anna.send("hi\n\u{7}there".into())?;
+                for news in [&mut anna_news, &mut guest_news] {
+                    ensure!(next(news).await? == "Anna: hi  there");
+                }
+                // An empty message is not shown to anyone.
+                guest.send("  ".into())?;
+                guest.send("привет".into())?;
+                for news in [&mut anna_news, &mut guest_news] {
+                    ensure!(next(news).await? == "Viewer 1: привет");
+                }
+                broadcast.say("Streamer", "hello");
+                for news in [&mut anna_news, &mut guest_news] {
+                    ensure!(next(news).await? == "Streamer: hello");
+                }
+                Ok(())
+            };
+            let stats = Arc::<Stats>::default();
+            let work = async {
+                tokio::select! {
+                    result = receive_stream(&first, link.clone(), stats.clone(), any_codec, start_one, |_, _| {}, anna_desk) => result,
+                    result = receive_stream(&second, link, stats.clone(), any_codec, start_two, |_, _| {}, guest_desk) => result,
+                    result = talk => result,
+                }
+            };
+            let result = timeout(Duration::from_secs(20), work).await?;
+            drop((one, two));
+            host.close().await;
+            result
         })
     }
 
@@ -837,8 +998,9 @@ mod tests {
                 Codec::H264 => Ok(()),
             };
             let start = |_: Video| panic!("started without a decoder");
+            let stats = Arc::default();
             let watching =
-                receive_stream(&viewer, link.clone(), Arc::default(), refuse, start, |_, _| {});
+                receive_stream(&viewer, link.clone(), stats, refuse, start, |_, _| {}, silent());
             let (served, watched) =
                 timeout(Duration::from_secs(20), async { tokio::join!(serving, watching) }).await?;
             ensure!(watched.unwrap_err().to_string() == "no decoder");
@@ -855,7 +1017,8 @@ mod tests {
             let viewer = Endpoint::bind(presets::Minimal).await?;
             let link = Link { token: [0; 16], ..link };
             let start = |_: Video| panic!("let in without the secret");
-            let error = receive_stream(&viewer, link, Arc::default(), any_codec, start, |_, _| {})
+            let stats = Arc::default();
+            let error = receive_stream(&viewer, link, stats, any_codec, start, |_, _| {}, silent())
                 .await
                 .unwrap_err();
             ensure!(error.to_string().contains("this link is not valid"), "{error:#}");
