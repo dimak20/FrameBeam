@@ -68,6 +68,28 @@ pub fn create_texture(
     texture.with_context(|| t!("failed to create a texture", "текстура не создалась"))
 }
 
+/// A texture in memory that the CPU can read. The GPU can only copy into it.
+pub fn create_readable(
+    device: &ID3D11Device,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.with_context(|| t!("failed to create a texture", "текстура не создалась"))
+}
+
 pub const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 pub const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 

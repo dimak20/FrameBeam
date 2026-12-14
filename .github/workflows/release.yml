@@ -68,6 +68,9 @@ jobs:
           else
             # An archive keeps the permission to run the file.
             tar -czf "dist/framebeam-$version-$PLATFORM.tar.gz" -C target/release framebeam
+            cargo install cargo-deb --version 3.8.0 --locked
+            # The program is already built. "deb" in Cargo.toml describes the package.
+            cargo deb --no-build --output "dist/framebeam-$version-$PLATFORM.deb"
           fi
 
       - uses: actions/upload-artifact@v7

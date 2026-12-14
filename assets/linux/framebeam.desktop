@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FrameBeam
+Comment=Watch a screen shared via a link
+Comment[ru]=Просмотр чужого экрана по ссылке
+Exec=framebeam
+Icon=framebeam
+Terminal=false
+Categories=Network;AudioVideo;Video;
+Keywords=screen;stream;share;
+StartupWMClass=framebeam

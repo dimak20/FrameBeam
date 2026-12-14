@@ -10,12 +10,17 @@ Show your screen or a single window to a friend via a link, at the full refresh 
 - **One file.** The same program streams and watches. Nothing to install on Windows.
 - **Peer-to-peer.** The connection is encrypted and goes directly whenever the network allows it.
 - **Any mix of sounds.** The sound of the window, a microphone, other programs or one output device, alone or together. By default a single window sends only its own sound, so a friend in a voice chat does not hear themselves.
+- **Preview.** You see what you are about to share before the stream starts.
 - **Adapts to the network.** The bitrate drops by itself when the channel is slow and rises back when it is not.
 - **Hardware encoding.** H.264 on the GPU, so the CPU stays free for the game.
 
 ## Download
 
-Get the latest version on the [Releases](https://github.com/dimak20/FrameBeam/releases/latest) page: one file for Windows, one for Linux.
+Get the latest version on the [Releases](https://github.com/dimak20/FrameBeam/releases/latest) page.
+
+- **Windows:** the `.exe` file. Just run it.
+- **Ubuntu 22.04 or later, Debian 12 or later:** the `.deb` package. It installs `mpv` too and adds FrameBeam to the menu: `sudo apt install ./framebeam-*.deb`
+- **Other Linux systems:** the `.tar.gz` archive with the program itself.
 
 ## Requirements
 
@@ -28,9 +33,11 @@ So far it has been tested with an NVIDIA GPU only. AMD and Intel should work thr
 
 ## How to use
 
-1. Run the program, choose the whole screen or a window, tick the sounds, and press **Start streaming**.
+1. Run the program, choose the whole screen or a window, check the preview, tick the sounds, and press **Start streaming**.
 2. Copy the link and send it to a friend.
-3. The friend runs the same program, pastes the link and presses **Connect**.
+3. The friend runs the same program, opens the **Watch** page, pastes the link and presses **Connect**.
+
+The button in the corner of the window changes the theme, the colour and the language.
 
 Anyone who has the link can watch. Every stream gets a new link, and the old one stops working when the stream ends.
 
@@ -65,6 +72,7 @@ framebeam test --pattern --fps 200    check the GPU without the network
 - **The microphone of Bluetooth headphones** switches them to headset mode, which sounds much worse. This is how Bluetooth works, so prefer another microphone.
 - **A program appears in the list of sounds** after it has played something, like in the Windows volume mixer.
 - **Watching on the same PC** works, but there is no sound if the stream includes all sounds, an output device or a microphone. Otherwise it would echo.
+- **A yellow border** around the window or the screen is drawn by Windows 10 while it is being captured, also for the preview. Viewers do not see it, and the button with an eye turns the preview off.
 - **Windows may warn** about an unknown publisher, because the program is not signed.
 
 ## Performance
@@ -100,6 +108,8 @@ sudo apt install build-essential cmake pkg-config libasound2-dev mpv
 cargo build --release
 ```
 
+To make a `.deb` package, run `cargo install cargo-deb`, then `cargo deb`.
+
 ## How it works
 
 ```
@@ -115,4 +125,4 @@ sound  -> WASAPI -> mixer          -> Opus             -> iroh (QUIC) -> speaker
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The [Inter](https://rsms.me/inter/) font is under the [SIL Open Font License](assets/fonts/OFL.txt).

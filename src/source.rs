@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -29,6 +29,23 @@ pub enum Source {
 }
 
 impl Source {
+    /// The window with this number, or the whole screen.
+    pub fn find(window: Option<isize>) -> Result<Self> {
+        let Some(id) = window else {
+            let monitor = Monitor::primary();
+            return Ok(Source::Screen(
+                monitor.with_context(|| t!("no monitor found", "монитор не найден"))?,
+            ));
+        };
+        let window = Window::from_raw_hwnd(id as *mut _);
+        ensure!(
+            window.is_valid(),
+            "{}",
+            t!("this window is already closed", "это окно уже закрыто")
+        );
+        Ok(Source::Window(window))
+    }
+
     /// Picture size in pixels.
     pub fn size(&self) -> Result<(u32, u32)> {
         Ok(match self {
@@ -116,6 +133,15 @@ impl GraphicsCaptureApiHandler for ScreenCapture {
 
 /// Captures a monitor or a window.
 fn capture<T: TryInto<GraphicsCaptureItemType>>(item: T, job: Job) -> Result<()> {
+    ScreenCapture::start(settings(item, job)?)
+        .with_context(|| t!("capture has stopped", "захват остановился"))
+}
+
+/// How to capture. `flags` is what the receiver of the frames needs.
+pub fn settings<T: TryInto<GraphicsCaptureItemType>, F>(
+    item: T,
+    flags: F,
+) -> Result<Settings<F, T>> {
     // Recent Windows 11 limits the rate and draws a border by itself, we turn that off there.
     // Windows 10 has no such settings, and asking for them would return an error.
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported()? {
@@ -128,7 +154,7 @@ fn capture<T: TryInto<GraphicsCaptureItemType>>(item: T, job: Job) -> Result<()>
     } else {
         DrawBorderSettings::Default
     };
-    let settings = Settings::new(
+    Ok(Settings::new(
         item,
         CursorCaptureSettings::Default,
         border,
@@ -136,9 +162,8 @@ fn capture<T: TryInto<GraphicsCaptureItemType>>(item: T, job: Job) -> Result<()>
         interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        job,
-    );
-    ScreenCapture::start(settings).with_context(|| t!("capture has stopped", "захват остановился"))
+        flags,
+    ))
 }
 
 /// Draws a moving picture at the given rate. Needed to test encoding

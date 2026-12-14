@@ -1,8 +1,9 @@
 //! Interface language. Both versions of a phrase are written together: `t!("Hello", "Привет")`,
 //! so a translation cannot be forgotten: the program simply will not compile.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+use crate::settings;
 
 /// The window with buttons passes the language to the programs it starts in this variable.
 pub const LANG_ENV: &str = "FRAMEBEAM_LANG";
@@ -46,7 +47,7 @@ pub fn set(lang: Lang) {
 pub fn init() {
     let lang = from_arguments(std::env::args())
         .or_else(|| Lang::parse(&std::env::var(LANG_ENV).ok()?))
-        .or_else(|| Lang::parse(&std::fs::read_to_string(settings_file()?).ok()?))
+        .or_else(|| Lang::parse(&settings::read("language")?))
         .or_else(|| Lang::parse(&sys_locale::get_locale()?));
     set(lang.unwrap_or(Lang::En));
 }
@@ -64,25 +65,9 @@ fn from_arguments(mut args: impl Iterator<Item = String>) -> Option<Lang> {
     None
 }
 
-/// Remembers the choice for the next launches. It is fine if this fails.
+/// Remembers the choice for the next launches.
 pub fn save(lang: Lang) {
-    if let Some(path) = settings_file() {
-        if let Some(folder) = path.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        let _ = std::fs::write(path, lang.code());
-    }
-}
-
-fn settings_file() -> Option<PathBuf> {
-    let folder = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("APPDATA")?)
-    } else if let Some(folder) = std::env::var_os("XDG_CONFIG_HOME") {
-        PathBuf::from(folder)
-    } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".config")
-    };
-    Some(folder.join("framebeam").join("language"))
+    settings::write("language", lang.code());
 }
 
 /// For constant phrases without substitutions.

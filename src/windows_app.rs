@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
+use eframe::egui;
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
@@ -21,6 +22,7 @@ use crate::audio::Player;
 use crate::encoder::Job;
 use crate::lang::{t, tr};
 use crate::net::{self, Broadcast, Video};
+pub use crate::preview::Preview;
 use crate::protocol::{Link, VideoInfo};
 use crate::sound::{Named, SoundSource};
 use crate::sound_capture;
@@ -45,14 +47,8 @@ pub fn init_thread() {
 fn find_source(args: &VideoArgs) -> Result<(Source, VideoInfo, bool)> {
     let monitor =
         Monitor::primary().with_context(|| t!("no monitor found", "монитор не найден"))?;
-    let source = if let Some(id) = args.window_id {
-        let window = Window::from_raw_hwnd(id as *mut _);
-        ensure!(
-            window.is_valid(),
-            "{}",
-            t!("this window is already closed", "это окно уже закрыто")
-        );
-        Source::Window(window)
+    let source = if args.window_id.is_some() {
+        Source::find(args.window_id)?
     } else if let Some(text) = &args.window {
         Source::Window(find_window(text)?)
     } else if args.pattern {
@@ -125,6 +121,11 @@ pub fn refresh_rate() -> Option<u32> {
 pub fn windows() -> Vec<(isize, String)> {
     let found = source::windows().unwrap_or_default();
     found.into_iter().map(|(window, label)| (window.as_raw_hwnd() as isize, label)).collect()
+}
+
+/// Starts a small live picture of a window, or of the whole screen.
+pub fn preview(window: Option<isize>, ctx: &egui::Context) -> Result<Preview> {
+    Preview::start(Source::find(window)?, ctx)
 }
 
 /// Programs, output devices and microphones for the list in the interface.

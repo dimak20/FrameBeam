@@ -1,6 +1,6 @@
 [package]
 name = "framebeam"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "P2P screen streamer with a high frame rate. Stream from Windows, watch on Windows and Linux"
@@ -55,6 +55,23 @@ features = [
 # Puts the icon into the exe, see build.rs.
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
+
+# The .deb package for Ubuntu and Debian: cargo deb
+[package.metadata.deb]
+maintainer = "dimak20 <dimak20@users.noreply.github.com>"
+section = "video"
+# Listed by hand: most of these libraries are opened while the program runs, so no tool finds
+# them. Releases are built on Ubuntu 22.04, hence libc6 2.35. The second name of libasound2
+# is for Ubuntu 24.04 and later.
+depends = "libc6 (>= 2.35), libgcc-s1, libasound2t64 | libasound2, mpv, libgl1, libegl1, libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6"
+extended-description = "Watch a screen that a friend shares from Windows via a link. The video goes directly from computer to computer, without accounts."
+assets = [
+    ["target/release/framebeam", "usr/bin/", "755"],
+    ["assets/linux/framebeam.desktop", "usr/share/applications/", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/512x512/apps/framebeam.png", "644"],
+    ["README.md", "usr/share/doc/framebeam/", "644"],
+    ["assets/fonts/OFL.txt", "usr/share/doc/framebeam/", "644"],
+]
 
 [profile.release]
 lto = "thin"

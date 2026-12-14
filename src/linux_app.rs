@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use eframe::egui;
 use tokio::time::{interval, sleep};
 
 use crate::audio::Player;
@@ -29,6 +30,23 @@ pub fn windows() -> Vec<(isize, String)> {
 
 pub fn sounds() -> Vec<Named> {
     Vec::new()
+}
+
+/// The same for the preview.
+pub struct Preview;
+
+impl Preview {
+    pub fn take(&self) -> Option<(egui::ColorImage, (u32, u32))> {
+        None
+    }
+
+    pub fn finished(&self) -> bool {
+        true
+    }
+}
+
+pub fn preview(_: Option<isize>, _: &egui::Context) -> Result<Preview> {
+    bail!("streaming works only on Windows")
 }
 
 pub fn refresh_rate() -> Option<u32> {

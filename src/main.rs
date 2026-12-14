@@ -4,7 +4,7 @@
 //!   source.rs (capture) -> encoder.rs (H.264) -> net.rs (iroh) -> viewer.rs (window)
 //! The path of sound:
 //!   sound_capture.rs (capture) -> mixer.rs (if there are several) -> audio.rs (Opus) -> net.rs (iroh) -> audio.rs (speakers)
-//! Without arguments the window with buttons opens (gui.rs).
+//! Without arguments the window with buttons opens (gui).
 
 // Without this line a black console would hang next to the window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -18,6 +18,7 @@ mod lang;
 mod mixer;
 mod net;
 mod protocol;
+mod settings;
 mod sound;
 mod stats;
 mod sync;
@@ -30,6 +31,8 @@ mod app;
 mod d3d;
 #[cfg(windows)]
 mod encoder;
+#[cfg(windows)]
+mod preview;
 #[cfg(windows)]
 mod sound_capture;
 #[cfg(windows)]
